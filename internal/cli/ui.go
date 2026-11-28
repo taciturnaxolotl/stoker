@@ -199,10 +199,12 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 		case protocol.PhaseDone:
 			if ev.Error != "" {
 				u.doneLine = styleErr.Render("✗ " + cleanError(ev.Error))
-			} else if ev.Status == "ok" {
-				u.doneLine = styleOK.Render("✓ " + firstNonEmpty(ev.Msg, "deploy complete"))
-			} else {
-				u.doneLine = styleErr.Render("✗ " + firstNonEmpty(ev.Msg, "deploy failed"))
+			} else if len(u.order) == 0 {
+				if ev.Status == "ok" {
+					u.doneLine = styleOK.Render("✓ " + firstNonEmpty(ev.Msg, "deploy complete"))
+				} else {
+					u.doneLine = styleErr.Render("✗ " + firstNonEmpty(ev.Msg, "deploy failed"))
+				}
 			}
 		}
 		u.redrawLocked(false)
