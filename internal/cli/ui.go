@@ -129,6 +129,7 @@ type nodeProgress struct {
 	phase      protocol.EventPhase
 	status     string
 	stats      string
+	diffCounts string
 	active     []protocol.ActiveBuild
 	durationMS int64
 	startedAt  time.Time
@@ -197,7 +198,9 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 		case protocol.PhaseFetch:
 			if ev.Status == "ok" {
 				u.fetchMsg = ""
-				scrollLines = append(scrollLines, wrapLines(styleDim.Render(ev.Msg), width, "  ")...)
+				rev := strings.TrimPrefix(ev.Msg, "resolved commit ")
+				line := fmt.Sprintf("%s %s %s", styleOK.Render(">"), styleDim.Render("commit"), styleAccent.Render(rev))
+				scrollLines = append(scrollLines, wrapLines(line, width, "  ")...)
 			} else {
 				u.fetchMsg = ev.Msg
 			}
@@ -230,6 +233,9 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 	}
 	if ev.Active != nil {
 		np.active = *ev.Active
+	}
+	if ev.Diff != nil {
+		np.diffCounts = formatDiffCounts(ev.Diff)
 	}
 	if ev.Phase != protocol.PhaseBuild || ev.Status != "" || ev.Error != "" {
 		np.active = nil
@@ -266,14 +272,12 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 				np.status = "ok"
 				np.finished = true
 			} else if ev.Msg != "" {
-				emitScroll(styleOK.Render("✓"), styleDim.Render(cleanBuildSummary(ev.Msg)))
+				emitScroll(styleOK.Render("✓"), formatBuildSummary(ev.Msg))
 			}
 		default:
 			if ev.Phase == protocol.PhaseBuild {
 				if stats, rest := splitBuildStats(ev.Msg); stats != "" {
 					np.stats = stats
-					// When the live active-build tree is driving progress, only emit warnings/errors
-					// to scrollback so the log stays quiet and high-signal.
 					if rest != "" && ev.Active == nil {
 						if g, formatted, ok := formatLogBody(rest); ok {
 							emitScroll(g, formatted)
@@ -287,15 +291,24 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 			} else if ev.Phase == protocol.PhaseDiff && ev.Diff != nil {
 				var diffBuf strings.Builder
 				renderPackageDiff(&diffBuf, ev.Diff, width)
+				prefix := styleNode.Render(ev.Node)
+				blank := strings.Repeat(" ", len(ev.Node))
+				first := true
 				for line := range strings.SplitSeq(strings.TrimRight(diffBuf.String(), "\n"), "\n") {
-					if line != "" {
-						scrollLines = append(scrollLines, styleNode.Render(ev.Node)+line)
+					if line == "" {
+						continue
+					}
+					if first {
+						scrollLines = append(scrollLines, "  "+prefix+line)
+						first = false
+					} else {
+						scrollLines = append(scrollLines, "  "+blank+line)
 					}
 				}
 			} else if ev.Phase == protocol.PhaseActivate && ev.Msg != "" {
-				emitScroll(stylePhase.Render("▸"), styleDim.Render(ev.Msg))
-			} else if ev.Phase == protocol.PhaseRoute && ev.Msg != "" {
-				emitScroll(styleDim.Render("→"), styleDim.Render(ev.Msg))
+				emitScroll(styleOK.Render(">"), stylePhase.Render("activating"))
+			} else if ev.Phase == protocol.PhaseRoute && ev.Msg != "" && !strings.Contains(ev.Msg, "(builder role)") {
+				emitScroll(styleAccent.Render("→"), styleDim.Render(ev.Msg))
 			}
 		}
 	}
@@ -320,15 +333,10 @@ func (u *deployUI) renderFrameLocked(scrollLines []string, final bool) {
 		if !final {
 			treeLines = u.formatActiveTreeLocked(width)
 		}
-		if len(treeLines) > 0 {
-			if u.hasLogs {
-				footer = append(footer, styleDim.Render("---"))
-			}
-			footer = append(footer, treeLines...)
-		}
-		if u.hasLogs || len(treeLines) > 0 {
+		if u.hasLogs {
 			footer = append(footer, styleDim.Render("---"))
 		}
+		footer = append(footer, treeLines...)
 		nameW := 0
 		for _, name := range u.order {
 			nameW = max(nameW, len(name))
@@ -395,19 +403,19 @@ func (u *deployUI) formatActiveTreeLocked(width int) []string {
 			if i == shown-1 && !hasOverflow {
 				conn = "└─"
 			}
-			glyph := styleDim.Render("↑")
+			glyph := styleAccent.Render("↑")
 			if act.Kind == "fetch" {
-				glyph = styleDim.Render("↓")
+				glyph = stylePhase.Render("↓")
 			}
 			phase := ""
 			if act.Phase != "" {
-				phase = " " + styleDim.Render("("+act.Phase+")")
+				phase = " " + styleWarn.Render(act.Phase)
 			}
-			line := fmt.Sprintf("%s %s %s%s", styleDim.Render(conn), glyph, styleDim.Render(act.Name), phase)
+			line := fmt.Sprintf("  %s %s %s%s", styleDim.Render(conn), glyph, act.Name, phase)
 			lines = append(lines, fitSingleLine(line, width))
 		}
 		if hasOverflow {
-			line := fmt.Sprintf("%s %s", styleDim.Render("└─"), styleDim.Render(fmt.Sprintf("… +%d more", len(np.active)-shown)))
+			line := fmt.Sprintf("  %s %s", styleDim.Render("└─"), styleDim.Render(fmt.Sprintf("… +%d more", len(np.active)-shown)))
 			lines = append(lines, fitSingleLine(line, width))
 		}
 	}
@@ -463,18 +471,48 @@ func cleanBuildSummary(s string) string {
 	return s
 }
 
+func formatBuildSummary(s string) string {
+	cleaned := strings.Replace(cleanBuildSummary(s), " derivations ", " drvs ", 1)
+	if left, right, ok := strings.Cut(cleaned, " → "); ok {
+		return styleDim.Render(left+" → ") + styleOK.Render(right)
+	}
+	return styleDim.Render(cleaned)
+}
+
+func formatDiffCounts(d *protocol.ClosureDiff) string {
+	var parts []string
+	if len(d.Added) > 0 {
+		parts = append(parts, styleOK.Render(fmt.Sprintf("+%d", len(d.Added))))
+	}
+	if len(d.Removed) > 0 {
+		parts = append(parts, styleErrDim.Render(fmt.Sprintf("-%d", len(d.Removed))))
+	}
+	if len(d.Updated) > 0 {
+		parts = append(parts, styleWarn.Render(fmt.Sprintf("~%d", len(d.Updated))))
+	}
+	return strings.Join(parts, " ")
+}
+
 func (u *deployUI) formatNodeFooter(np *nodeProgress, nameW int) string {
 	var icon, state string
 	switch {
 	case !np.finished:
 		icon = styleAccent.Render(spinnerFrames[u.frame%len(spinnerFrames)])
 		state = stylePhase.Render(string(np.phase))
-		if np.phase == protocol.PhaseBuild && np.stats != "" {
-			state += " " + styleDim.Render(np.stats)
+		if np.phase == protocol.PhaseActivate {
+			state = styleNode.Render(string(np.phase))
+		} else if np.phase == protocol.PhaseBuild {
+			state = styleAccent.Render(string(np.phase))
+			if np.stats != "" {
+				state += " " + styleDim.Render(np.stats)
+			}
 		}
 	case np.status == "ok":
 		icon = styleOK.Render("✓")
 		state = styleOK.Render("ok")
+		if np.diffCounts != "" {
+			state += " " + np.diffCounts
+		}
 	case np.status == "skipped":
 		icon = styleDim.Render("·")
 		state = styleDim.Render("unchanged")
