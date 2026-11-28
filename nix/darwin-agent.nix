@@ -69,6 +69,11 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    system.activationScripts.postActivation.text = lib.mkAfter ''
+      /usr/libexec/ApplicationFirewall/socketfilterfw --add ${lib.escapeShellArg (lib.getExe cfg.package)} >/dev/null 2>&1 || true
+      /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp ${lib.escapeShellArg (lib.getExe cfg.package)} >/dev/null 2>&1 || true
+    '';
+
     launchd.daemons.stoker-agent = {
       serviceConfig = {
         Label = "sh.dunkirk.stoker-agent";
