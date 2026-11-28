@@ -5,7 +5,10 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -115,4 +118,45 @@ func TestRenderStatusCompact(t *testing.T) {
 		}
 	}
 	t.Log("\n" + out)
+}
+
+func TestWatchSelfUpgradeWaitsUntilIdle(t *testing.T) {
+	dir := t.TempDir()
+	v1 := filepath.Join(dir, "v1")
+	v2 := filepath.Join(dir, "v2")
+	_ = os.WriteFile(v1, []byte("1"), 0o644)
+	_ = os.WriteFile(v2, []byte("2"), 0o644)
+	link := filepath.Join(dir, "unit.service")
+	if err := os.Symlink(v1, link); err != nil {
+		t.Fatal(err)
+	}
+
+	var busy atomic.Bool
+	busy.Store(true)
+	restarted := make(chan struct{}, 1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startSelfUpgradeWatch(ctx, link, 15*time.Millisecond, busy.Load, func() {
+		restarted <- struct{}{}
+	})
+
+	// Flip symlink while busy — must NOT restart yet.
+	_ = os.Remove(link)
+	if err := os.Symlink(v2, link); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-restarted:
+		t.Fatalf("restarted while coordinator was still busy")
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	// Mark idle — should restart promptly.
+	busy.Store(false)
+	select {
+	case <-restarted:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("expected restart once coordinator became idle")
+	}
 }

@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"time"
 
@@ -373,7 +374,15 @@ func newCoordinatorCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return serveHTTP(cmd.Context(), "coordinator", cfg.ListenAddr, cfg.ListenPort, srv.Handler(), cmd.ErrOrStderr())
+			runCtx, cancel := context.WithCancel(cmd.Context())
+			defer cancel()
+			if watchPath := os.Getenv("STOKER_RESTART_WATCH_FILE"); watchPath != "" {
+				startSelfUpgradeWatch(runCtx, watchPath, 2*time.Second, srv.IsBusy, func() {
+					fmt.Fprintf(cmd.ErrOrStderr(), "[stoker-coordinator] %s changed and no deploys are active; exiting for systemd restart\n", watchPath)
+					cancel()
+				})
+			}
+			return serveHTTP(runCtx, "coordinator", cfg.ListenAddr, cfg.ListenPort, srv.Handler(), cmd.ErrOrStderr())
 		},
 	}
 	cmd.Flags().StringVar(&cfgPath, "config", "/etc/stoker/coordinator.toml", "path to coordinator config")
@@ -527,4 +536,36 @@ func writePrettyJSON(w io.Writer, v any) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(v)
+}
+
+// startSelfUpgradeWatch snapshots path's resolved symlink target synchronously,
+// then polls in the background and invokes onRestart once it changes and isBusy() is false.
+func startSelfUpgradeWatch(ctx context.Context, path string, interval time.Duration, isBusy func() bool, onRestart func()) {
+	initial, err := filepath.EvalSymlinks(path)
+	if err != nil || initial == "" {
+		return
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+
+		changed := false
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if !changed {
+					cur, err := filepath.EvalSymlinks(path)
+					if err == nil && cur != "" && cur != initial {
+						changed = true
+					}
+				}
+				if changed && !isBusy() {
+					onRestart()
+					return
+				}
+			}
+		}
+	}()
 }

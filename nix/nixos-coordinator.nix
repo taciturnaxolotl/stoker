@@ -96,6 +96,9 @@ in
       after = [ "network-online.target" ] ++ lib.optional tailscaleEnabled "tailscaled.service";
       wants = [ "network-online.target" ] ++ lib.optional tailscaleEnabled "tailscaled.service";
       wantedBy = [ "multi-user.target" ];
+      # Never let switch-to-configuration kill the coordinator mid-deploy;
+      # it watches its own unit symlink and exits cleanly once deploys finish.
+      restartIfChanged = false;
 
       path =
         lib.optional (config.nix.enable && config.nix.package != null) config.nix.package
@@ -115,11 +118,12 @@ in
         Environment = [
           "HOME=/var/lib/stoker-coordinator"
           "XDG_CACHE_HOME=/var/cache/stoker-coordinator"
+          "STOKER_RESTART_WATCH_FILE=/etc/systemd/system/stoker-coordinator.service"
         ];
         EnvironmentFile = lib.mkIf (cfg.environmentFile != null) cfg.environmentFile;
         ExecStart = "${lib.getExe cfg.package} coordinator --config ${lib.escapeShellArg (toString configPath)}";
-        Restart = "on-failure";
-        RestartSec = "5s";
+        Restart = "always";
+        RestartSec = "1s";
       };
     };
   };

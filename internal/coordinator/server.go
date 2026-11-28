@@ -34,8 +34,9 @@ type Server struct {
 	healthClient *http.Client
 	history      *HistoryStore
 
-	activeMu sync.Mutex
-	active   map[string]*activeNodeRun
+	activeMu        sync.Mutex
+	active          map[string]*activeNodeRun
+	inFlightDeploys atomic.Int64
 
 	pollInterval time.Duration
 }
@@ -102,6 +103,17 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /deploy", s.authz.WrapFunc(auth.AccessWrite, s.handleDeploy))
 	mux.Handle("POST /rollback", s.authz.WrapFunc(auth.AccessWrite, s.handleRollback))
 	return mux
+}
+
+// IsBusy reports whether any deploy or rollback is currently in flight.
+func (s *Server) IsBusy() bool {
+	if s.inFlightDeploys.Load() > 0 {
+		return true
+	}
+	s.activeMu.Lock()
+	busy := len(s.active) > 0
+	s.activeMu.Unlock()
+	return busy
 }
 
 func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
@@ -223,6 +235,9 @@ func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request) {
+	s.inFlightDeploys.Add(1)
+	defer s.inFlightDeploys.Add(-1)
+
 	var req protocol.DeployRequest
 	if err := protocol.DecodeJSON(r, &req, true); err != nil {
 		http.Error(w, fmt.Sprintf("invalid json: %v", err), http.StatusBadRequest)
