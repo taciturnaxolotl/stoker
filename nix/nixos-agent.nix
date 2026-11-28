@@ -6,6 +6,7 @@ let
   tomlFormat = pkgs.formats.toml { };
   defaultSettings = {
     platform = "nixos";
+    persist_dir = "/var/lib/stoker-agent";
   };
   mergedSettings = lib.recursiveUpdate defaultSettings cfg.settings;
   generatedConfig = tomlFormat.generate "stoker-agent.toml" mergedSettings;
@@ -90,7 +91,7 @@ in
         User = "root";
         RuntimeDirectory = "stoker";
         RuntimeDirectoryPreserve = "yes";
-        StateDirectory = "stoker";
+        StateDirectory = "stoker-agent";
         EnvironmentFile = lib.mkIf (cfg.environmentFile != null) cfg.environmentFile;
         ExecStart = "${lib.getExe cfg.package} agent --config ${lib.escapeShellArg (toString configPath)}";
         Restart = "on-failure";

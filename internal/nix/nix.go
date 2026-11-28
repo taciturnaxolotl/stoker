@@ -144,17 +144,23 @@ func (r *CLIRunner) nixStoreBin() string {
 // EvalToplevel evaluates both outPath and drvPath in a single nix eval call.
 func (r *CLIRunner) EvalToplevel(ctx context.Context, flakeRef, flakeAttr string) (EvalResult, error) {
 	target := ToplevelTarget(flakeRef, flakeAttr)
-	cmd := r.nixCmd(ctx, "eval", "--json", "--apply", "x: { inherit (x) outPath drvPath; }", target)
+	// Do not name the JSON key `outPath`: Nix's builtins.toJSON coerces any attrset
+	// containing `outPath` into a bare string.
+	cmd := r.nixCmd(ctx, "eval", "--json", "--apply", "x: { out = x.outPath; drv = x.drvPath; }", target)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		return EvalResult{}, fmt.Errorf("eval %s: %w: %s", flakeAttr, err, strings.TrimSpace(stderr.String()))
 	}
-	var res EvalResult
-	if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+	var raw struct {
+		Out string `json:"out"`
+		Drv string `json:"drv"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &raw); err != nil {
 		return EvalResult{}, fmt.Errorf("decode eval json for %s: %w", flakeAttr, err)
 	}
+	res := EvalResult{OutPath: raw.Out, DrvPath: raw.Drv}
 	if err := ValidateStorePath(res.OutPath); err != nil {
 		return EvalResult{}, fmt.Errorf("eval returned invalid outPath: %w", err)
 	}

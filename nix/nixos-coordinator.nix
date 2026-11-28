@@ -4,7 +4,12 @@
 let
   cfg = config.services.stoker-coordinator;
   tomlFormat = pkgs.formats.toml { };
-  generatedConfig = tomlFormat.generate "stoker-coordinator.toml" cfg.settings;
+  defaultSettings = {
+    state_dir = "/var/lib/stoker-coordinator";
+    workdir = "/var/lib/stoker-coordinator/repo";
+  };
+  mergedSettings = lib.recursiveUpdate defaultSettings cfg.settings;
+  generatedConfig = tomlFormat.generate "stoker-coordinator.toml" mergedSettings;
   configPath = if cfg.configFile != null then cfg.configFile else generatedConfig;
   tailscaleEnabled = config.services.tailscale.enable or false;
 in
@@ -77,7 +82,7 @@ in
     users.users.${cfg.user} = lib.mkIf (cfg.user == "stoker") {
       isSystemUser = true;
       group = cfg.group;
-      home = "/var/lib/stoker";
+      home = "/var/lib/stoker-coordinator";
       createHome = true;
     };
 
@@ -104,12 +109,12 @@ in
         Type = "simple";
         User = cfg.user;
         Group = cfg.group;
-        StateDirectory = "stoker";
-        CacheDirectory = "stoker";
-        WorkingDirectory = "/var/lib/stoker";
+        StateDirectory = "stoker-coordinator";
+        CacheDirectory = "stoker-coordinator";
+        WorkingDirectory = "/var/lib/stoker-coordinator";
         Environment = [
-          "HOME=/var/lib/stoker"
-          "XDG_CACHE_HOME=/var/cache/stoker"
+          "HOME=/var/lib/stoker-coordinator"
+          "XDG_CACHE_HOME=/var/cache/stoker-coordinator"
         ];
         EnvironmentFile = lib.mkIf (cfg.environmentFile != null) cfg.environmentFile;
         ExecStart = "${lib.getExe cfg.package} coordinator --config ${lib.escapeShellArg (toString configPath)}";
