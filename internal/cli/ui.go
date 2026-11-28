@@ -117,6 +117,7 @@ type deployUI struct {
 	order       []string
 	nodes       map[string]*nodeProgress
 	fetchMsg    string
+	hasLogs     bool
 	footerLines int
 	frame       int
 	stopCh      chan struct{}
@@ -227,19 +228,19 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 		np.durationMS = ev.DurationMS
 	}
 
-	prefix := styleNode.Render(ev.Node) + " " + styleDim.Render(string(ev.Phase))
-	emitScroll := func(body string) {
+	emitScroll := func(glyph, body string) {
 		if body == "" || body == np.lastLog {
 			return
 		}
 		np.lastLog = body
-		scrollLines = append(scrollLines, wrapLines(prefix+"  "+body, width, "  ")...)
+		line := fmt.Sprintf("%s %s %s", glyph, styleNode.Render(ev.Node), body)
+		scrollLines = append(scrollLines, wrapLines(line, width, "  ")...)
 	}
 
 	if ev.Error != "" {
 		np.status = firstNonEmpty(ev.Status, "failed")
 		np.finished = true
-		emitScroll(styleErrDim.Render(cleanError(ev.Error)))
+		emitScroll(styleErr.Render("✗"), styleErrDim.Render(cleanError(ev.Error)))
 	} else {
 		switch ev.Status {
 		case "skipped":
@@ -248,38 +249,42 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 		case "dry_run":
 			np.status = "dry_run"
 			np.finished = true
-			emitScroll(styleWarn.Render(ev.Msg))
+			emitScroll(styleWarn.Render("○"), styleWarn.Render(cleanBuildSummary(ev.Msg)))
 		case "failed", "rolled_back":
 			np.status = ev.Status
 			np.finished = true
-			emitScroll(styleErrDim.Render(firstNonEmpty(ev.Msg, ev.Status)))
+			emitScroll(styleErr.Render("✗"), styleErrDim.Render(firstNonEmpty(ev.Msg, ev.Status)))
 		case "ok":
 			if ev.Phase == protocol.PhaseConfirm {
 				np.status = "ok"
 				np.finished = true
 			} else if ev.Msg != "" {
-				emitScroll(styleDim.Render(ev.Msg))
+				emitScroll(styleOK.Render("✓"), styleDim.Render(cleanBuildSummary(ev.Msg)))
 			}
 		default:
 			if ev.Phase == protocol.PhaseBuild {
 				if stats, rest := splitBuildStats(ev.Msg); stats != "" {
 					np.stats = stats
 					if rest != "" {
-						emitScroll(styleDim.Render(rest))
+						if g, formatted, ok := formatLogBody(rest); ok {
+							emitScroll(g, formatted)
+						}
 					}
-				} else if ev.Msg != "" {
-					emitScroll(styleDim.Render(ev.Msg))
+				} else if g, formatted, ok := formatLogBody(ev.Msg); ok {
+					emitScroll(g, formatted)
 				}
 			} else if ev.Phase == protocol.PhaseDiff && ev.Diff != nil {
 				var diffBuf strings.Builder
 				renderPackageDiff(&diffBuf, ev.Diff, width)
 				for line := range strings.SplitSeq(strings.TrimRight(diffBuf.String(), "\n"), "\n") {
 					if line != "" {
-						scrollLines = append(scrollLines, line)
+						scrollLines = append(scrollLines, styleNode.Render(ev.Node)+line)
 					}
 				}
-			} else if ev.Msg != "" && ev.Phase != protocol.PhaseEval {
-				emitScroll(styleDim.Render(ev.Msg))
+			} else if ev.Phase == protocol.PhaseActivate && ev.Msg != "" {
+				emitScroll(stylePhase.Render("▸"), styleDim.Render(ev.Msg))
+			} else if ev.Phase == protocol.PhaseRoute && ev.Msg != "" {
+				emitScroll(styleDim.Render("→"), styleDim.Render(ev.Msg))
 			}
 		}
 	}
@@ -289,6 +294,9 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 
 func (u *deployUI) renderFrameLocked(scrollLines []string, final bool) {
 	width := terminalWidth(u.rawOut)
+	if len(scrollLines) > 0 {
+		u.hasLogs = true
+	}
 
 	var footer []string
 	if u.fetchMsg != "" && len(u.order) == 0 {
@@ -296,35 +304,101 @@ func (u *deployUI) renderFrameLocked(scrollLines []string, final bool) {
 		footer = append(footer, fitSingleLine(line, width))
 	}
 
-	nameW := 0
-	for _, name := range u.order {
-		nameW = max(nameW, len(name))
-	}
-	for _, name := range u.order {
-		np := u.nodes[name]
-		footer = append(footer, fitSingleLine(u.formatNodeFooter(np, nameW), width))
+	if len(u.order) > 0 {
+		if u.hasLogs {
+			ruleW := 40
+			if width > 0 {
+				ruleW = min(width, 60)
+			}
+			footer = append(footer, styleDim.Render(strings.Repeat("─", ruleW)))
+		}
+		nameW := 0
+		for _, name := range u.order {
+			nameW = max(nameW, len(name))
+		}
+		for _, name := range u.order {
+			np := u.nodes[name]
+			footer = append(footer, fitSingleLine(u.formatNodeFooter(np, nameW), width))
+		}
 	}
 
 	var buf strings.Builder
 	buf.WriteString(ansiSyncStart)
 	if u.footerLines > 0 {
-		fmt.Fprintf(&buf, "\x1b[%dA\r\x1b[J", u.footerLines)
+		if u.footerLines > 1 {
+			fmt.Fprintf(&buf, "\x1b[%dA", u.footerLines-1)
+		}
+		buf.WriteString("\r\x1b[J")
 	}
 	for _, line := range scrollLines {
 		buf.WriteString(line)
 		buf.WriteByte('\n')
 	}
-	for _, line := range footer {
+	for i, line := range footer {
 		buf.WriteString(line)
-		buf.WriteByte('\n')
+		if i < len(footer)-1 {
+			buf.WriteByte('\n')
+		}
 	}
 	if final {
+		if len(footer) > 0 {
+			buf.WriteByte('\n')
+		}
 		buf.WriteString(ansiShowCursor)
 	}
 	buf.WriteString(ansiSyncEnd)
 
 	_, _ = io.WriteString(u.out, buf.String())
 	u.footerLines = len(footer)
+}
+
+// formatLogBody classifies a build log line into a nom-style glyph + styled text.
+func formatLogBody(msg string) (string, string, bool) {
+	s := strings.TrimSpace(msg)
+	if s == "" || isNoisyLogLine(s) {
+		return "", "", false
+	}
+	// Strip legacy nix "building '/nix/store/<32hash>-name.drv'..." format.
+	if strings.HasPrefix(s, "building '/nix/store/") {
+		s = "building " + strings.TrimSuffix(shortStoreName(strings.Trim(strings.TrimPrefix(s, "building "), "'.")), ".drv")
+	}
+	switch {
+	case strings.HasPrefix(s, "building "):
+		return styleAccent.Render("↑"), styleDim.Render("building ") + strings.TrimPrefix(s, "building "), true
+	case strings.HasPrefix(s, "fetching "):
+		return stylePhase.Render("↓"), styleDim.Render(s), true
+	case strings.HasPrefix(s, "warning:") || strings.HasPrefix(s, "Warning:"):
+		return styleWarn.Render("⚠"), styleWarn.Render(s), true
+	case strings.HasPrefix(s, "error:") || strings.HasPrefix(s, "Error:"):
+		return styleErr.Render("✗"), styleErrDim.Render(s), true
+	case strings.HasPrefix(s, "pushing ") || strings.HasPrefix(s, "cache push"):
+		return styleOK.Render("↑"), styleDim.Render(cleanBuildSummary(s)), true
+	default:
+		return styleDim.Render("·"), styleDim.Render(s), true
+	}
+}
+
+func isNoisyLogLine(s string) bool {
+	return strings.HasPrefix(s, "remote:") ||
+		strings.HasPrefix(s, "From ") ||
+		strings.HasPrefix(s, "* branch") ||
+		strings.HasPrefix(s, "* [new") ||
+		strings.HasPrefix(s, "warning: redirecting to ")
+}
+
+func cleanBuildSummary(s string) string {
+	if idx := strings.Index(s, " -> "); idx >= 0 {
+		right := strings.TrimSpace(s[idx+4:])
+		return s[:idx] + " → " + shortStoreName(right)
+	}
+	if idx := strings.Index(s, "/nix/store/"); idx >= 0 {
+		end := idx + len("/nix/store/")
+		for end < len(s) && s[end] != ' ' && s[end] != '\'' && s[end] != '"' {
+			end++
+		}
+		return s[:idx] + shortStoreName(s[idx:end]) + s[end:]
+	}
+	return s
 }
 
 func (u *deployUI) formatNodeFooter(np *nodeProgress, nameW int) string {

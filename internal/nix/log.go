@@ -58,8 +58,11 @@ func (t *LogTracker) BuiltCount() int { return t.builtCnt }
 func (t *LogTracker) ParseLine(line string) (string, bool) {
 	trimmed := strings.TrimSpace(line)
 	if !strings.HasPrefix(trimmed, "@nix ") {
-		if trimmed == "" {
+		if trimmed == "" || isNoisyGitLine(trimmed) {
 			return "", false
+		}
+		if strings.HasPrefix(trimmed, "building '/nix/store/") {
+			return "building " + extractDrvName(nil, trimmed), true
 		}
 		return trimmed, true
 	}
@@ -119,14 +122,21 @@ func (t *LogTracker) ParseLine(line string) (string, bool) {
 
 	case "msg":
 		if ev.Level <= 1 && ev.Msg != "" {
-			// Only surface warnings/errors.
-			first := strings.SplitN(strings.TrimSpace(ev.Msg), "\n", 2)[0]
-			if first != "" {
+			first, _, _ := strings.Cut(strings.TrimSpace(ev.Msg), "\n")
+			if first != "" && !isNoisyGitLine(first) {
 				return first, true
 			}
 		}
 	}
 	return "", false
+}
+
+func isNoisyGitLine(s string) bool {
+	return strings.HasPrefix(s, "remote:") ||
+		strings.HasPrefix(s, "From ") ||
+		strings.HasPrefix(s, "* branch") ||
+		strings.HasPrefix(s, "* [new") ||
+		strings.HasPrefix(s, "warning: redirecting to ")
 }
 
 func (t *LogTracker) formatProgress(detail string) string {
