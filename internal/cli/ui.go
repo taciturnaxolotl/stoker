@@ -105,34 +105,33 @@ func withSpinner[T any](stderr io.Writer, enabled bool, label string, fn func() 
 	return res, err
 }
 
-// deployUI renders a live inline per-node progress block on a TTY, or plain
-// streaming event lines when piped / in CI.
+// deployUI streams wrapped log lines into normal terminal scrollback above a
+// compact, single-line-per-node status footer (immune to resize ghosting).
+// When stdout is not a TTY, it falls back to plain streaming event lines.
 type deployUI struct {
 	rawOut io.Writer
 	out    io.Writer
 	tty    bool
 
-	mu        sync.Mutex
-	order     []string
-	nodes     map[string]*nodeProgress
-	header    string
-	doneLine  string
-	linesUp   int
-	frame     int
-	stopCh    chan struct{}
-	stoppedCh chan struct{}
+	mu          sync.Mutex
+	order       []string
+	nodes       map[string]*nodeProgress
+	fetchMsg    string
+	footerLines int
+	frame       int
+	stopCh      chan struct{}
+	stoppedCh   chan struct{}
 }
 
 type nodeProgress struct {
 	name       string
 	phase      protocol.EventPhase
 	status     string
-	msg        string
-	errMsg     string
-	diff       string
+	stats      string
 	durationMS int64
 	startedAt  time.Time
 	finished   bool
+	lastLog    string
 }
 
 func newDeployUI(rawOut io.Writer) *deployUI {
@@ -159,13 +158,13 @@ func (u *deployUI) tickLoop() {
 		select {
 		case <-u.stopCh:
 			u.mu.Lock()
-			u.redrawLocked(true)
+			u.renderFrameLocked(nil, true)
 			u.mu.Unlock()
 			return
 		case <-ticker.C:
 			u.mu.Lock()
 			u.frame++
-			u.redrawLocked(false)
+			u.renderFrameLocked(nil, false)
 			u.mu.Unlock()
 		}
 	}
@@ -188,26 +187,31 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 
+	var scrollLines []string
+	width := terminalWidth(u.rawOut)
+
 	if ev.Node == "" {
 		switch ev.Phase {
 		case protocol.PhaseFetch:
 			if ev.Status == "ok" {
-				u.header = fmt.Sprintf("%s %s", styleOK.Render("✓"), styleDim.Render(ev.Msg))
+				u.fetchMsg = ""
+				scrollLines = append(scrollLines, wrapLines(fmt.Sprintf("%s %s", styleOK.Render("✓"), styleDim.Render(ev.Msg)), width, "  ")...)
 			} else {
-				u.header = ev.Msg
+				u.fetchMsg = ev.Msg
 			}
 		case protocol.PhaseDone:
+			u.fetchMsg = ""
 			if ev.Error != "" {
-				u.doneLine = styleErr.Render("✗ " + cleanError(ev.Error))
+				scrollLines = append(scrollLines, wrapLines(styleErr.Render("✗ "+cleanError(ev.Error)), width, "  ")...)
 			} else if len(u.order) == 0 {
 				if ev.Status == "ok" {
-					u.doneLine = styleOK.Render("✓ " + firstNonEmpty(ev.Msg, "deploy complete"))
+					scrollLines = append(scrollLines, styleOK.Render("✓ "+firstNonEmpty(ev.Msg, "deploy complete")))
 				} else {
-					u.doneLine = styleErr.Render("✗ " + firstNonEmpty(ev.Msg, "deploy failed"))
+					scrollLines = append(scrollLines, styleErr.Render("✗ "+firstNonEmpty(ev.Msg, "deploy failed")))
 				}
 			}
 		}
-		u.redrawLocked(false)
+		u.renderFrameLocked(scrollLines, false)
 		return
 	}
 
@@ -219,118 +223,100 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 	}
 
 	np.phase = ev.Phase
-	if ev.Msg != "" {
-		np.msg = ev.Msg
-	}
-	if ev.Diff != nil && ev.Diff.Summary != "" {
-		np.diff = ev.Diff.Summary
-	}
 	if ev.DurationMS > 0 {
 		np.durationMS = ev.DurationMS
 	}
+
+	prefix := styleNode.Render(ev.Node) + " " + styleDim.Render(string(ev.Phase))
+	emitScroll := func(body string) {
+		if body == "" || body == np.lastLog {
+			return
+		}
+		np.lastLog = body
+		scrollLines = append(scrollLines, wrapLines(prefix+"  "+body, width, "  ")...)
+	}
+
 	if ev.Error != "" {
-		np.errMsg = cleanError(ev.Error)
 		np.status = firstNonEmpty(ev.Status, "failed")
 		np.finished = true
+		emitScroll(styleErrDim.Render(cleanError(ev.Error)))
 	} else {
 		switch ev.Status {
-		case "skipped", "dry_run", "failed", "rolled_back":
+		case "skipped":
+			np.status = "skipped"
+			np.finished = true
+		case "dry_run":
+			np.status = "dry_run"
+			np.finished = true
+			emitScroll(styleWarn.Render(ev.Msg))
+		case "failed", "rolled_back":
 			np.status = ev.Status
 			np.finished = true
+			emitScroll(styleErrDim.Render(firstNonEmpty(ev.Msg, ev.Status)))
 		case "ok":
 			if ev.Phase == protocol.PhaseConfirm {
 				np.status = "ok"
 				np.finished = true
+			} else if ev.Msg != "" {
+				emitScroll(styleDim.Render(ev.Msg))
+			}
+		default:
+			if ev.Phase == protocol.PhaseBuild {
+				if stats, rest := splitBuildStats(ev.Msg); stats != "" {
+					np.stats = stats
+					if rest != "" {
+						emitScroll(styleDim.Render(rest))
+					}
+				} else if ev.Msg != "" {
+					emitScroll(styleDim.Render(ev.Msg))
+				}
+			} else if ev.Phase == protocol.PhaseDiff && ev.Diff != nil {
+				var diffBuf strings.Builder
+				renderPackageDiff(&diffBuf, ev.Diff, width)
+				for line := range strings.SplitSeq(strings.TrimRight(diffBuf.String(), "\n"), "\n") {
+					if line != "" {
+						scrollLines = append(scrollLines, line)
+					}
+				}
+			} else if ev.Msg != "" && ev.Phase != protocol.PhaseEval {
+				emitScroll(styleDim.Render(ev.Msg))
 			}
 		}
 	}
 
-	u.redrawLocked(false)
+	u.renderFrameLocked(scrollLines, false)
 }
 
-func (u *deployUI) redrawLocked(final bool) {
+func (u *deployUI) renderFrameLocked(scrollLines []string, final bool) {
 	width := terminalWidth(u.rawOut)
 
-	var lines []string
-	if u.header != "" {
-		if !strings.HasPrefix(u.header, "\x1b") && !strings.HasPrefix(u.header, "✓") {
-			lines = append(lines, wrapLines(fmt.Sprintf("%s %s", styleAccent.Render(spinnerFrames[u.frame%len(spinnerFrames)]), styleDim.Render(u.header)), width, "  ")...)
-		} else {
-			lines = append(lines, wrapLines(u.header, width, "  ")...)
-		}
+	var footer []string
+	if u.fetchMsg != "" && len(u.order) == 0 {
+		line := fmt.Sprintf("%s %s", styleAccent.Render(spinnerFrames[u.frame%len(spinnerFrames)]), styleDim.Render(u.fetchMsg))
+		footer = append(footer, fitSingleLine(line, width))
 	}
 
 	nameW := 0
 	for _, name := range u.order {
 		nameW = max(nameW, len(name))
 	}
-	// Continuation indent aligns wrapped detail text cleanly under the detail column.
-	detailIndent := strings.Repeat(" ", min(2+nameW+2+8+2, max(2, width/3)))
-
 	for _, name := range u.order {
 		np := u.nodes[name]
-		var icon string
-		switch {
-		case !np.finished:
-			icon = styleAccent.Render(spinnerFrames[u.frame%len(spinnerFrames)])
-		case np.status == "ok":
-			icon = styleOK.Render("✓")
-		case np.status == "skipped":
-			icon = styleDim.Render("·")
-		case np.status == "dry_run":
-			icon = styleWarn.Render("○")
-		default:
-			icon = styleErr.Render("✗")
-		}
-
-		paddedName := fmt.Sprintf("%-*s", nameW, np.name)
-		phase := stylePhase.Render(fmt.Sprintf("%-8s", string(np.phase)))
-
-		var detail string
-		switch {
-		case np.errMsg != "":
-			detail = styleErrDim.Render(np.errMsg)
-		case np.status == "skipped":
-			detail = styleDim.Render("unchanged")
-		case np.status == "ok" && np.diff != "":
-			detail = styleOK.Render("confirmed") + " " + styleDim.Render(np.diff)
-		case np.status == "ok":
-			detail = styleOK.Render("confirmed")
-		default:
-			detail = styleDim.Render(np.msg)
-		}
-
-		dur := ""
-		if np.durationMS > 0 {
-			dur = styleDim.Render(" (" + formatDuration(np.durationMS) + ")")
-		} else if !np.finished {
-			dur = styleDim.Render(fmt.Sprintf(" (%.0fs)", time.Since(np.startedAt).Seconds()))
-		}
-
-		line := fmt.Sprintf("%s %s  %s  %s%s", icon, styleBold.Render(paddedName), phase, detail, dur)
-		lines = append(lines, wrapLines(line, width, detailIndent)...)
-	}
-
-	if u.doneLine != "" {
-		lines = append(lines, wrapLines(u.doneLine, width, "  ")...)
+		footer = append(footer, fitSingleLine(u.formatNodeFooter(np, nameW), width))
 	}
 
 	var buf strings.Builder
 	buf.WriteString(ansiSyncStart)
-	if u.linesUp > 0 {
-		fmt.Fprintf(&buf, "\x1b[%dA", u.linesUp)
+	if u.footerLines > 0 {
+		fmt.Fprintf(&buf, "\x1b[%dA\r\x1b[J", u.footerLines)
 	}
-	for _, line := range lines {
-		buf.WriteString("\r\x1b[2K")
+	for _, line := range scrollLines {
 		buf.WriteString(line)
 		buf.WriteByte('\n')
 	}
-	// Clear any leftover lines if the rendered block shrank.
-	if extra := u.linesUp - len(lines); extra > 0 {
-		for range extra {
-			buf.WriteString("\r\x1b[2K\n")
-		}
-		fmt.Fprintf(&buf, "\x1b[%dA", extra)
+	for _, line := range footer {
+		buf.WriteString(line)
+		buf.WriteByte('\n')
 	}
 	if final {
 		buf.WriteString(ansiShowCursor)
@@ -338,7 +324,58 @@ func (u *deployUI) redrawLocked(final bool) {
 	buf.WriteString(ansiSyncEnd)
 
 	_, _ = io.WriteString(u.out, buf.String())
-	u.linesUp = len(lines)
+	u.footerLines = len(footer)
+}
+
+func (u *deployUI) formatNodeFooter(np *nodeProgress, nameW int) string {
+	var icon, state string
+	switch {
+	case !np.finished:
+		icon = styleAccent.Render(spinnerFrames[u.frame%len(spinnerFrames)])
+		state = stylePhase.Render(string(np.phase))
+		if np.phase == protocol.PhaseBuild && np.stats != "" {
+			state += " " + styleDim.Render(np.stats)
+		}
+	case np.status == "ok":
+		icon = styleOK.Render("✓")
+		state = styleOK.Render("ok")
+	case np.status == "skipped":
+		icon = styleDim.Render("·")
+		state = styleDim.Render("unchanged")
+	case np.status == "dry_run":
+		icon = styleWarn.Render("○")
+		state = styleWarn.Render("dry-run")
+	default:
+		icon = styleErr.Render("✗")
+		state = styleErr.Render(np.status)
+	}
+
+	dur := ""
+	if np.durationMS > 0 {
+		dur = styleDim.Render(" " + formatDuration(np.durationMS))
+	} else if !np.finished {
+		dur = styleDim.Render(fmt.Sprintf(" %.0fs", time.Since(np.startedAt).Seconds()))
+	}
+
+	return fmt.Sprintf("%s %s  %s%s", icon, styleBold.Render(fmt.Sprintf("%-*s", nameW, np.name)), state, dur)
+}
+
+func fitSingleLine(s string, width int) string {
+	if width <= 0 || ansi.StringWidth(s) <= width {
+		return s
+	}
+	return ansi.Truncate(s, width, "…")
+}
+
+// splitBuildStats splits "↓ 3/12 ↑ 1/4  building foo" into ("↓ 3/12 ↑ 1/4", "building foo").
+func splitBuildStats(msg string) (string, string) {
+	if !strings.HasPrefix(msg, "↓ ") && !strings.HasPrefix(msg, "↑ ") {
+		return "", msg
+	}
+	if stats, rest, ok := strings.Cut(msg, "  "); ok {
+		return stats, rest
+	}
+	return msg, ""
 }
 
 func renderEventLine(out io.Writer, ev protocol.Event) {

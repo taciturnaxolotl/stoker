@@ -76,4 +76,8 @@ func TestUIFormatHelpers(t *testing.T) {
 	if wrapped[1][:4] != "    " {
 		t.Fatalf("expected continuation indent, got %q", wrapped[1])
 	}
+
+	if stats, rest := splitBuildStats("↓ 3/12 ↑ 1/4  building stoker (buildPhase)"); stats != "↓ 3/12 ↑ 1/4" || rest != "building stoker (buildPhase)" {
+		t.Fatalf("splitBuildStats = (%q, %q)", stats, rest)
+	}
 }
