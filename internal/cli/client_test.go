@@ -1,10 +1,13 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"tangled.org/dunkirk.sh/stoker/internal/protocol"
 )
@@ -80,4 +83,36 @@ func TestUIFormatHelpers(t *testing.T) {
 	if stats, rest := splitBuildStats("↓ 3/12 ↑ 1/4  building stoker (buildPhase)"); stats != "↓ 3/12 ↑ 1/4" || rest != "building stoker (buildPhase)" {
 		t.Fatalf("splitBuildStats = (%q, %q)", stats, rest)
 	}
+}
+
+func TestRenderStatusCompact(t *testing.T) {
+	now := time.Now().Add(-5 * time.Minute)
+	var buf bytes.Buffer
+	renderStatus(&buf, &protocol.FleetStatusResponse{
+		Nodes: []protocol.NodeStatusSummary{
+			{
+				Node:          "beef",
+				System:        "aarch64-darwin",
+				Role:          "builder",
+				Reachable:     true,
+				CurrentSystem: "/nix/store/h69nk9w7wxgq4mjiqinzbcjhmya0k8dv-darwin-system-26.05.d31953c",
+				LastRev:       "c84f45002ed9abc",
+				LastDeployAt:  &now,
+			},
+			{
+				Node:      "terebithia",
+				System:    "aarch64-linux",
+				Role:      "light",
+				Reachable: false,
+				Error:     `agent terebithia GET http://terebithia:7421/status: Get "http://terebithia:7421/status": dial tcp 100.105.182.50:7421: connect: connection refused`,
+			},
+		},
+	})
+	out := buf.String()
+	for _, want := range []string{"● beef", "5m ago", "darwin-system-26.05.d31953c", "c84f45002e", "✗ terebithia", "unreachable", "connection refused"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("renderStatus missing %q in:\n%s", want, out)
+		}
+	}
+	t.Log("\n" + out)
 }

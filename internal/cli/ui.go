@@ -430,45 +430,72 @@ func renderStatus(rawOut io.Writer, resp *protocol.FleetStatusResponse) {
 		return
 	}
 
-	nameW, sysW, roleW, healthW := 0, 0, 0, 0
-	badges := make([]string, len(resp.Nodes))
-	for i, n := range resp.Nodes {
-		badges[i] = renderStatusBadge(n.Reachable, n.Pending)
+	nameW, sysW, roleW := 0, 0, 0
+	for _, n := range resp.Nodes {
 		nameW = max(nameW, len(n.Node))
 		sysW = max(sysW, len(n.System))
 		roleW = max(roleW, len(n.Role))
-		healthW = max(healthW, lipgloss.Width(badges[i]))
 	}
 
-	for i, n := range resp.Nodes {
-		var meta []string
-		if n.LastRev != "" {
-			meta = append(meta, shortRev(n.LastRev))
-		}
-		if n.LastDeployAt != nil {
-			meta = append(meta, n.LastDeployAt.Local().Format("Jan 02 15:04"))
-		}
-		if n.CurrentSystem != "" {
-			meta = append(meta, shortStoreName(n.CurrentSystem))
-		} else if n.Error != "" {
-			meta = append(meta, styleErrDim.Render(cleanError(n.Error)))
-		}
-
-		healthPad := strings.Repeat(" ", max(0, healthW-lipgloss.Width(badges[i])))
-		tail := styleDim.Render(strings.Join(meta, "  "))
-		if n.CurrentSystem == "" && n.Error != "" {
-			// Keep error styling without wrapping in styleDim.
-			tail = strings.Join(meta, "  ")
+	for _, n := range resp.Nodes {
+		var icon, stateNote string
+		switch {
+		case !n.Reachable:
+			icon = styleErr.Render("✗")
+			stateNote = styleErrDim.Render("unreachable")
+		case n.Pending != nil:
+			icon = styleWarn.Render("◐")
+			stateNote = styleWarn.Render(string(n.Pending.Status))
+		default:
+			icon = styleOK.Render("●")
+			if n.LastDeployAt != nil {
+				stateNote = styleDim.Render(formatRelativeTime(*n.LastDeployAt))
+			}
 		}
 
-		line := fmt.Sprintf("%s  %s  %s  %s%s  %s",
+		header := fmt.Sprintf("%s %s  %s  %s",
+			icon,
 			styleBold.Render(fmt.Sprintf("%-*s", nameW, n.Node)),
 			fmt.Sprintf("%-*s", sysW, n.System),
 			styleDim.Render(fmt.Sprintf("%-*s", roleW, n.Role)),
-			badges[i], healthPad,
-			tail,
 		)
-		writeWrapped(out, line, width, "  ")
+		if stateNote != "" {
+			header += "  " + stateNote
+		}
+		writeWrapped(out, header, width, "  ")
+
+		var details []string
+		if n.CurrentSystem != "" {
+			details = append(details, styleDim.Render(shortStoreName(n.CurrentSystem)))
+		}
+		if n.LastRev != "" {
+			details = append(details, styleAccent.Render(shortRev(n.LastRev)))
+		}
+		if !n.Reachable && n.Error != "" {
+			details = append(details, styleErrDim.Render(cleanError(n.Error)))
+		}
+		if len(details) > 0 {
+			writeWrapped(out, "  "+strings.Join(details, styleDim.Render(" · ")), width, "  ")
+		}
+	}
+}
+
+func formatRelativeTime(t time.Time) string {
+	d := time.Since(t)
+	if d < 0 {
+		d = 0
+	}
+	switch {
+	case d < time.Minute:
+		return "just now"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh ago", int(d.Hours()))
+	case d < 7*24*time.Hour:
+		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
+	default:
+		return t.Local().Format("Jan 02")
 	}
 }
 
@@ -640,16 +667,6 @@ func renderHistory(rawOut io.Writer, entries []protocol.HistoryEntry) {
 
 func renderValidLine(out io.Writer, text string) {
 	_, _ = fmt.Fprintf(out, "%s %s\n", styleOK.Render("✓"), text)
-}
-
-func renderStatusBadge(ok bool, pending *protocol.PendingState) string {
-	if !ok {
-		return styleErr.Render("● unreachable")
-	}
-	if pending != nil {
-		return styleWarn.Render("◐ " + string(pending.Status))
-	}
-	return styleOK.Render("● ok")
 }
 
 func renderHistoryStatus(status string) string {
