@@ -68,4 +68,12 @@ func TestUIFormatHelpers(t *testing.T) {
 	if got := cleanError(rawErr); got != "connection refused" {
 		t.Fatalf("cleanError = %q, want %q", got, "connection refused")
 	}
+
+	wrapped := wrapLines("✗ prattle  eval  decode eval json for nixosConfigurations.prattle: unexpected token", 40, "    ")
+	if len(wrapped) < 2 {
+		t.Fatalf("expected line to wrap at width 40, got %v", wrapped)
+	}
+	if wrapped[1][:4] != "    " {
+		t.Fatalf("expected continuation indent, got %q", wrapped[1])
+	}
 }

@@ -60,6 +60,13 @@ func terminalWidth(w io.Writer) int {
 	return width
 }
 
+const (
+	ansiHideCursor = "\x1b[?25l"
+	ansiShowCursor = "\x1b[?25h"
+	ansiSyncStart  = "\x1b[?2026h"
+	ansiSyncEnd    = "\x1b[?2026l"
+)
+
 // withSpinner runs fn while showing a subtle inline spinner on TTY stderr.
 func withSpinner[T any](stderr io.Writer, enabled bool, label string, fn func() (T, error)) (T, error) {
 	if !enabled || !isTTY(stderr) {
@@ -67,6 +74,7 @@ func withSpinner[T any](stderr io.Writer, enabled bool, label string, fn func() 
 	}
 
 	tw := termWriter(stderr)
+	_, _ = fmt.Fprint(tw, ansiHideCursor)
 	done := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Go(func() {
@@ -80,11 +88,11 @@ func withSpinner[T any](stderr io.Writer, enabled bool, label string, fn func() 
 			if elapsed >= time.Second {
 				suffix = styleDim.Render(fmt.Sprintf(" %.1fs", elapsed.Seconds()))
 			}
-			_, _ = fmt.Fprintf(tw, "\r\x1b[2K%s %s%s", styleAccent.Render(spinnerFrames[i%len(spinnerFrames)]), styleDim.Render(label), suffix)
+			_, _ = fmt.Fprintf(tw, "%s\r\x1b[2K%s %s%s%s", ansiSyncStart, styleAccent.Render(spinnerFrames[i%len(spinnerFrames)]), styleDim.Render(label), suffix, ansiSyncEnd)
 			i++
 			select {
 			case <-done:
-				_, _ = fmt.Fprint(tw, "\r\x1b[2K")
+				_, _ = fmt.Fprintf(tw, "\r\x1b[2K%s", ansiShowCursor)
 				return
 			case <-ticker.C:
 			}
@@ -135,6 +143,7 @@ func newDeployUI(rawOut io.Writer) *deployUI {
 		nodes:  make(map[string]*nodeProgress),
 	}
 	if ui.tty {
+		_, _ = fmt.Fprint(ui.out, ansiHideCursor)
 		ui.stopCh = make(chan struct{})
 		ui.stoppedCh = make(chan struct{})
 		go ui.tickLoop()
@@ -150,13 +159,13 @@ func (u *deployUI) tickLoop() {
 		select {
 		case <-u.stopCh:
 			u.mu.Lock()
-			u.redrawLocked()
+			u.redrawLocked(true)
 			u.mu.Unlock()
 			return
 		case <-ticker.C:
 			u.mu.Lock()
 			u.frame++
-			u.redrawLocked()
+			u.redrawLocked(false)
 			u.mu.Unlock()
 		}
 	}
@@ -196,7 +205,7 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 				u.doneLine = styleErr.Render("✗ " + firstNonEmpty(ev.Msg, "deploy failed"))
 			}
 		}
-		u.redrawLocked()
+		u.redrawLocked(false)
 		return
 	}
 
@@ -234,21 +243,18 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 		}
 	}
 
-	u.redrawLocked()
+	u.redrawLocked(false)
 }
 
-func (u *deployUI) redrawLocked() {
+func (u *deployUI) redrawLocked(final bool) {
 	width := terminalWidth(u.rawOut)
-	if u.linesUp > 0 {
-		_, _ = fmt.Fprintf(u.out, "\x1b[%dA", u.linesUp)
-	}
 
 	var lines []string
 	if u.header != "" {
 		if !strings.HasPrefix(u.header, "\x1b") && !strings.HasPrefix(u.header, "✓") {
-			lines = append(lines, fmt.Sprintf("%s %s", styleAccent.Render(spinnerFrames[u.frame%len(spinnerFrames)]), styleDim.Render(u.header)))
+			lines = append(lines, wrapLines(fmt.Sprintf("%s %s", styleAccent.Render(spinnerFrames[u.frame%len(spinnerFrames)]), styleDim.Render(u.header)), width, "  ")...)
 		} else {
-			lines = append(lines, u.header)
+			lines = append(lines, wrapLines(u.header, width, "  ")...)
 		}
 	}
 
@@ -256,6 +262,8 @@ func (u *deployUI) redrawLocked() {
 	for _, name := range u.order {
 		nameW = max(nameW, len(name))
 	}
+	// Continuation indent aligns wrapped detail text cleanly under the detail column.
+	detailIndent := strings.Repeat(" ", min(2+nameW+2+8+2, max(2, width/3)))
 
 	for _, name := range u.order {
 		np := u.nodes[name]
@@ -298,16 +306,36 @@ func (u *deployUI) redrawLocked() {
 		}
 
 		line := fmt.Sprintf("%s %s  %s  %s%s", icon, styleBold.Render(paddedName), phase, detail, dur)
-		lines = append(lines, fitWidth(line, width))
+		lines = append(lines, wrapLines(line, width, detailIndent)...)
 	}
 
 	if u.doneLine != "" {
-		lines = append(lines, fitWidth(u.doneLine, width))
+		lines = append(lines, wrapLines(u.doneLine, width, "  ")...)
 	}
 
-	for _, line := range lines {
-		_, _ = fmt.Fprintf(u.out, "\r\x1b[2K%s\n", line)
+	var buf strings.Builder
+	buf.WriteString(ansiSyncStart)
+	if u.linesUp > 0 {
+		fmt.Fprintf(&buf, "\x1b[%dA", u.linesUp)
 	}
+	for _, line := range lines {
+		buf.WriteString("\r\x1b[2K")
+		buf.WriteString(line)
+		buf.WriteByte('\n')
+	}
+	// Clear any leftover lines if the rendered block shrank.
+	if extra := u.linesUp - len(lines); extra > 0 {
+		for range extra {
+			buf.WriteString("\r\x1b[2K\n")
+		}
+		fmt.Fprintf(&buf, "\x1b[%dA", extra)
+	}
+	if final {
+		buf.WriteString(ansiShowCursor)
+	}
+	buf.WriteString(ansiSyncEnd)
+
+	_, _ = io.WriteString(u.out, buf.String())
 	u.linesUp = len(lines)
 }
 
@@ -401,7 +429,7 @@ func renderStatus(rawOut io.Writer, resp *protocol.FleetStatusResponse) {
 			badges[i], healthPad,
 			tail,
 		)
-		_, _ = fmt.Fprintln(out, fitWidth(line, width))
+		writeWrapped(out, line, width, "  ")
 	}
 }
 
@@ -446,7 +474,7 @@ func renderDiff(rawOut io.Writer, resp *protocol.DiffResponse) {
 			statuses[i], stPad,
 			details[i],
 		)
-		_, _ = fmt.Fprintln(out, fitWidth(line, width))
+		writeWrapped(out, line, width, "  ")
 		if n.Changed && n.Diff != nil {
 			renderPackageDiff(out, n.Diff, width)
 		}
@@ -473,7 +501,7 @@ func renderPackageDiff(out io.Writer, d *protocol.ClosureDiff, width int) {
 			styleDim.Render("→"),
 			styleOK.Render(u.NewVersion),
 		)
-		_, _ = fmt.Fprintln(out, fitWidth(line, width))
+		writeWrapped(out, line, width, "    ")
 		shown++
 	}
 	for _, a := range d.Added {
@@ -485,7 +513,7 @@ func renderPackageDiff(out io.Writer, d *protocol.ClosureDiff, width int) {
 			ver = " " + styleDim.Render(a.NewVersion)
 		}
 		line := fmt.Sprintf("  %s %s%s", styleOK.Render("+"), a.Name, ver)
-		_, _ = fmt.Fprintln(out, fitWidth(line, width))
+		writeWrapped(out, line, width, "    ")
 		shown++
 	}
 	for _, r := range d.Removed {
@@ -497,7 +525,7 @@ func renderPackageDiff(out io.Writer, d *protocol.ClosureDiff, width int) {
 			ver = " " + styleDim.Render(r.OldVersion)
 		}
 		line := fmt.Sprintf("  %s %s%s", styleErrDim.Render("-"), r.Name, ver)
-		_, _ = fmt.Fprintln(out, fitWidth(line, width))
+		writeWrapped(out, line, width, "    ")
 		shown++
 	}
 	if total > shown {
@@ -527,7 +555,7 @@ func renderRollback(rawOut io.Writer, resp *protocol.RollbackResponse) {
 			badge,
 			detail,
 		)
-		_, _ = fmt.Fprintln(out, fitWidth(line, width))
+		writeWrapped(out, line, width, "  ")
 	}
 }
 
@@ -567,7 +595,7 @@ func renderHistory(rawOut io.Writer, entries []protocol.HistoryEntry) {
 			styleDim.Render(fmt.Sprintf("%5s", formatDuration(e.DurationMS))),
 			summary,
 		)
-		_, _ = fmt.Fprintln(out, fitWidth(line, width))
+		writeWrapped(out, line, width, "  ")
 	}
 }
 
@@ -596,11 +624,34 @@ func renderHistoryStatus(status string) string {
 	}
 }
 
-func fitWidth(s string, width int) string {
+// wrapLines wraps s to width while preserving ANSI styling, indenting
+// continuation lines so nothing is ever cut off on narrow terminals.
+func wrapLines(s string, width int, contIndent string) []string {
 	if width <= 0 || ansi.StringWidth(s) <= width {
-		return s
+		return strings.Split(s, "\n")
 	}
-	return ansi.Truncate(s, width, "…")
+	wrapped := ansi.Wrap(s, width, " /:")
+	parts := strings.Split(wrapped, "\n")
+	if len(parts) <= 1 || contIndent == "" {
+		return parts
+	}
+	contW := width - len(contIndent)
+	if contW < 10 {
+		return parts
+	}
+	out := make([]string, 0, len(parts))
+	out = append(out, parts[0])
+	rest := strings.TrimLeft(strings.Join(parts[1:], " "), " ")
+	for line := range strings.SplitSeq(ansi.Wrap(rest, contW, " /:"), "\n") {
+		out = append(out, contIndent+strings.TrimLeft(line, " "))
+	}
+	return out
+}
+
+func writeWrapped(out io.Writer, s string, width int, contIndent string) {
+	for _, line := range wrapLines(s, width, contIndent) {
+		_, _ = fmt.Fprintln(out, line)
+	}
 }
 
 func shortRev(rev string) string {
