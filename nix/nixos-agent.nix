@@ -10,7 +10,7 @@ let
   mergedSettings = lib.recursiveUpdate defaultSettings cfg.settings;
   generatedConfig = tomlFormat.generate "stoker-agent.toml" mergedSettings;
   configPath = if cfg.configFile != null then cfg.configFile else generatedConfig;
-  listenPort = mergedSettings.listen_port or 7421;
+  tailscaleEnabled = config.services.tailscale.enable or false;
 in
 {
   options.services.stoker-agent = {
@@ -37,12 +37,18 @@ in
     openFirewallOnTailscale = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Open listen_port on the Tailscale interface only.";
+      description = "Open firewallPort on the Tailscale interface only.";
+    };
+
+    firewallPort = lib.mkOption {
+      type = lib.types.port;
+      default = mergedSettings.listen_port or 7421;
+      description = "TCP port to open on tailscaleInterface (override if using configFile or custom listen_addr).";
     };
 
     tailscaleInterface = lib.mkOption {
       type = lib.types.str;
-      default = "tailscale0";
+      default = config.services.tailscale.interfaceName or "tailscale0";
       description = "Tailscale network interface name for firewall rules.";
     };
 
@@ -53,28 +59,30 @@ in
     };
 
     environmentFile = lib.mkOption {
-      type = lib.types.nullOr lib.types.path;
+      type = lib.types.nullOr lib.types.str;
       default = null;
-      description = "Optional EnvironmentFile for cache credentials or git tokens.";
+      description = "Optional runtime path to an EnvironmentFile for cache credentials or git tokens (not copied to /nix/store).";
     };
   };
 
   config = lib.mkIf cfg.enable {
     networking.firewall.interfaces.${cfg.tailscaleInterface}.allowedTCPPorts =
-      lib.mkIf cfg.openFirewallOnTailscale [ listenPort ];
+      lib.mkIf cfg.openFirewallOnTailscale [ cfg.firewallPort ];
 
     systemd.services.stoker-agent = {
       description = "Stoker deployment agent";
-      after = [ "network-online.target" "tailscaled.service" ];
-      wants = [ "network-online.target" "tailscaled.service" ];
+      after = [ "network-online.target" ] ++ lib.optional tailscaleEnabled "tailscaled.service";
+      wants = [ "network-online.target" ] ++ lib.optional tailscaleEnabled "tailscaled.service";
       wantedBy = [ "multi-user.target" ];
 
-      path = [
-        config.nix.package
-        pkgs.git
-        pkgs.openssh
-        pkgs.systemd
-      ] ++ cfg.extraPackages;
+      path =
+        lib.optional (config.nix.enable && config.nix.package != null) config.nix.package
+        ++ [
+          pkgs.git
+          pkgs.openssh
+          pkgs.systemd
+        ]
+        ++ cfg.extraPackages;
 
       serviceConfig = {
         Type = "simple";
@@ -84,7 +92,7 @@ in
         RuntimeDirectoryPreserve = "yes";
         StateDirectory = "stoker";
         EnvironmentFile = lib.mkIf (cfg.environmentFile != null) cfg.environmentFile;
-        ExecStart = "${lib.getExe cfg.package} agent --config ${configPath}";
+        ExecStart = "${lib.getExe cfg.package} agent --config ${lib.escapeShellArg (toString configPath)}";
         Restart = "on-failure";
         RestartSec = "5s";
       };

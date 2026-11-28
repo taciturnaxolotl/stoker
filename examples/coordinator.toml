@@ -16,6 +16,7 @@ push_cache_on_local_build = false
 # Optional: load node definitions from a JSON or TOML file inside the repo
 # (or an absolute path on disk). Explicit [nodes.*] below override file entries.
 # nodes_file = "deploy-targets.json"
+# agent_token_file = "/run/secrets/stoker-agent-token" # when agents use auth.mode = "token"
 
 [auth]
 mode = "tailscale" # "tailscale", "token", or "none"

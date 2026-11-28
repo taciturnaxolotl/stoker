@@ -138,6 +138,10 @@ func (s *Server) handleBuild(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if req.RequireCachePush && len(s.cfg.CachePushCmd) == 0 {
+		http.Error(w, "offloaded build requires cache_push_cmd on builder agent, but none is configured", http.StatusPreconditionFailed)
+		return
+	}
 
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.WriteHeader(http.StatusOK)
@@ -170,10 +174,6 @@ func (s *Server) handleBuild(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.RequireCachePush {
-		if len(s.cfg.CachePushCmd) == 0 {
-			emit(protocol.BuildEvent{Type: protocol.BuildEventError, Error: "offloaded build requires cache_push_cmd on builder agent, but none is configured"})
-			return
-		}
 		emit(protocol.BuildEvent{Type: protocol.BuildEventLog, Line: fmt.Sprintf("pushing %s to binary cache", outPath)})
 		if err := s.nixRunner.PushCache(r.Context(), s.cfg.CachePushCmd, outPath); err != nil {
 			emit(protocol.BuildEvent{Type: protocol.BuildEventError, Error: fmt.Sprintf("cache push failed: %v", err)})

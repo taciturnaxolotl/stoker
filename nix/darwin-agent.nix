@@ -15,6 +15,17 @@ let
   # Compatible with both standard nix-darwin (nix.enable = true) and Determinate Nix (nix.enable = false).
   extraBinPath = lib.makeBinPath ([ pkgs.git pkgs.openssh ] ++ cfg.extraPackages);
   servicePath = "${extraBinPath}:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+
+  startWrapper = pkgs.writeShellScript "stoker-agent-start" ''
+    set -euo pipefail
+    if [ -n "''${STOKER_ENV_FILE:-}" ] && [ -r "$STOKER_ENV_FILE" ]; then
+      set -a
+      # shellcheck disable=SC1090
+      . "$STOKER_ENV_FILE"
+      set +a
+    fi
+    exec ${lib.escapeShellArg (lib.getExe cfg.package)} agent --config ${lib.escapeShellArg (toString configPath)}
+  '';
 in
 {
   options.services.stoker-agent = {
@@ -44,6 +55,12 @@ in
       description = "Extra packages added to the agent PATH (e.g. attic-client, cachix).";
     };
 
+    environmentFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional runtime path to a KEY=VALUE env file sourced before exec (e.g. for ATTIC_TOKEN / CACHIX_AUTH_TOKEN).";
+    };
+
     logPath = lib.mkOption {
       type = lib.types.str;
       default = "/var/log/stoker-agent.log";
@@ -55,16 +72,24 @@ in
     launchd.daemons.stoker-agent = {
       serviceConfig = {
         Label = "sh.dunkirk.stoker-agent";
-        ProgramArguments = [
-          (lib.getExe cfg.package)
-          "agent"
-          "--config"
-          (toString configPath)
-        ];
-        EnvironmentVariables = {
-          PATH = servicePath;
-          HOME = "/var/root";
-        };
+        ProgramArguments =
+          if cfg.environmentFile != null then
+            [ (toString startWrapper) ]
+          else
+            [
+              (lib.getExe cfg.package)
+              "agent"
+              "--config"
+              (toString configPath)
+            ];
+        EnvironmentVariables =
+          {
+            PATH = servicePath;
+            HOME = "/var/root";
+          }
+          // lib.optionalAttrs (cfg.environmentFile != null) {
+            STOKER_ENV_FILE = cfg.environmentFile;
+          };
         RunAtLoad = true;
         KeepAlive = true;
         # Critical: allow detached activator/watchdog children to survive

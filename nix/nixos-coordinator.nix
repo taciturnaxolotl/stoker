@@ -6,7 +6,7 @@ let
   tomlFormat = pkgs.formats.toml { };
   generatedConfig = tomlFormat.generate "stoker-coordinator.toml" cfg.settings;
   configPath = if cfg.configFile != null then cfg.configFile else generatedConfig;
-  listenPort = cfg.settings.listen_port or 7420;
+  tailscaleEnabled = config.services.tailscale.enable or false;
 in
 {
   options.services.stoker-coordinator = {
@@ -45,12 +45,18 @@ in
     openFirewallOnTailscale = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Open listen_port on the Tailscale interface only.";
+      description = "Open firewallPort on the Tailscale interface only.";
+    };
+
+    firewallPort = lib.mkOption {
+      type = lib.types.port;
+      default = cfg.settings.listen_port or 7420;
+      description = "TCP port to open on tailscaleInterface (override if using configFile or custom listen_addr).";
     };
 
     tailscaleInterface = lib.mkOption {
       type = lib.types.str;
-      default = "tailscale0";
+      default = config.services.tailscale.interfaceName or "tailscale0";
       description = "Tailscale network interface name for firewall rules.";
     };
 
@@ -61,9 +67,9 @@ in
     };
 
     environmentFile = lib.mkOption {
-      type = lib.types.nullOr lib.types.path;
+      type = lib.types.nullOr lib.types.str;
       default = null;
-      description = "Optional EnvironmentFile for git credentials or tokens.";
+      description = "Optional runtime path to an EnvironmentFile for git credentials or tokens (not copied to /nix/store).";
     };
   };
 
@@ -78,19 +84,21 @@ in
     users.groups.${cfg.group} = lib.mkIf (cfg.group == "stoker") { };
 
     networking.firewall.interfaces.${cfg.tailscaleInterface}.allowedTCPPorts =
-      lib.mkIf cfg.openFirewallOnTailscale [ listenPort ];
+      lib.mkIf cfg.openFirewallOnTailscale [ cfg.firewallPort ];
 
     systemd.services.stoker-coordinator = {
       description = "Stoker deployment coordinator";
-      after = [ "network-online.target" "tailscaled.service" ];
-      wants = [ "network-online.target" "tailscaled.service" ];
+      after = [ "network-online.target" ] ++ lib.optional tailscaleEnabled "tailscaled.service";
+      wants = [ "network-online.target" ] ++ lib.optional tailscaleEnabled "tailscaled.service";
       wantedBy = [ "multi-user.target" ];
 
-      path = [
-        config.nix.package
-        pkgs.git
-        pkgs.openssh
-      ] ++ cfg.extraPackages;
+      path =
+        lib.optional (config.nix.enable && config.nix.package != null) config.nix.package
+        ++ [
+          pkgs.git
+          pkgs.openssh
+        ]
+        ++ cfg.extraPackages;
 
       serviceConfig = {
         Type = "simple";
@@ -104,7 +112,7 @@ in
           "XDG_CACHE_HOME=/var/cache/stoker"
         ];
         EnvironmentFile = lib.mkIf (cfg.environmentFile != null) cfg.environmentFile;
-        ExecStart = "${lib.getExe cfg.package} coordinator --config ${configPath}";
+        ExecStart = "${lib.getExe cfg.package} coordinator --config ${lib.escapeShellArg (toString configPath)}";
         Restart = "on-failure";
         RestartSec = "5s";
       };

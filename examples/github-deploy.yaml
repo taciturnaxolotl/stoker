@@ -22,9 +22,11 @@ jobs:
 
       - name: Install stoker
         run: |
+          mkdir -p "$HOME/.local/bin"
           # Replace with your release URL or prebuilt artifact
-          curl -fsSL https://example.com/stoker-linux-amd64 -o /usr/local/bin/stoker
-          chmod +x /usr/local/bin/stoker
+          curl -fsSL https://example.com/stoker-linux-amd64 -o "$HOME/.local/bin/stoker"
+          chmod +x "$HOME/.local/bin/stoker"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Deploy changed hosts
         env:
