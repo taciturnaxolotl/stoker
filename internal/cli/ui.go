@@ -197,7 +197,7 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 		case protocol.PhaseFetch:
 			if ev.Status == "ok" {
 				u.fetchMsg = ""
-				scrollLines = append(scrollLines, wrapLines(fmt.Sprintf("%s %s", styleOK.Render("✓"), styleDim.Render(ev.Msg)), width, "  ")...)
+				scrollLines = append(scrollLines, wrapLines(styleDim.Render(ev.Msg), width, "  ")...)
 			} else {
 				u.fetchMsg = ev.Msg
 			}
