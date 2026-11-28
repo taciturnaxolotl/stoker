@@ -29,12 +29,19 @@ func (s *Server) deployNode(
 	start := time.Now()
 	deployID := newDeployID()
 
-	release, err := s.acquireNodeLock(ctx, node.Name)
+	runCtx, release, err := s.startNodeRun(ctx, node.Name, protocol.ActiveDeploy{
+		DeployID:    deployID,
+		Phase:       protocol.PhaseEval,
+		Rev:         sha,
+		TriggeredBy: caller,
+		StartedAt:   start.UTC(),
+	}, req.CancelInProgress)
 	if err != nil {
 		emit(protocol.Event{Node: node.Name, Phase: protocol.PhaseEval, Status: "failed", Error: err.Error(), DurationMS: time.Since(start).Milliseconds()})
 		return false
 	}
 	defer release()
+	ctx = runCtx
 
 	record := func(status, targetPath, drvPath string, diff *protocol.ClosureDiff, errMsg string) {
 		_ = s.history.Append(protocol.HistoryEntry{
@@ -109,12 +116,14 @@ func (s *Server) deployNode(
 		return true
 	}
 
+	s.setNodePhase(node.Name, deployID, protocol.PhaseRoute)
 	builder, routeReason, err := s.chooseBuilder(ctx, node, allNodes, flakeRef)
 	if err != nil {
 		return fail(protocol.PhaseRoute, "failed", evalRes.OutPath, evalRes.DrvPath, nil, err.Error())
 	}
 	emit(protocol.Event{Node: node.Name, Phase: protocol.PhaseRoute, Msg: fmt.Sprintf("building on %s (%s)", builder.Name, routeReason)})
 
+	s.setNodePhase(node.Name, deployID, protocol.PhaseBuild)
 	offloaded := builder.Name != node.Name
 	outPath, builtDrvs, err := s.agents.Build(ctx, builder, protocol.BuildRequest{
 		RepoURL:          s.cfg.RepoURL,
@@ -136,6 +145,7 @@ func (s *Server) deployNode(
 		Msg:    fmt.Sprintf("built %d derivations -> %s", builtDrvs, filepath.Base(outPath)),
 	})
 
+	s.setNodePhase(node.Name, deployID, protocol.PhaseActivate)
 	emit(protocol.Event{Node: node.Name, Phase: protocol.PhaseActivate, Msg: "starting detached activation"})
 	_, err = s.agents.Activate(ctx, node, protocol.ActivateRequest{
 		DeployID:       deployID,
@@ -161,6 +171,7 @@ func (s *Server) deployNode(
 		return fail(protocol.PhaseActivate, string(stateResp.Status), outPath, evalRes.DrvPath, stateResp.Diff, errMsg)
 	}
 
+	s.setNodePhase(node.Name, deployID, protocol.PhaseConfirm)
 	if node.HealthCheckURL != "" {
 		if err := s.runHealthCheck(ctx, node.HealthCheckURL); err != nil {
 			return fail(protocol.PhaseConfirm, "failed", outPath, evalRes.DrvPath, stateResp.Diff,

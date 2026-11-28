@@ -284,3 +284,60 @@ func TestEndToEndDeploySkipAndOffload(t *testing.T) {
 		t.Fatalf("unexpected history: %+v", hist)
 	}
 }
+
+func TestActiveNodeRunFailFastAndReplace(t *testing.T) {
+	srv, err := NewServer(&config.CoordinatorConfig{
+		StateDir: t.TempDir(),
+		Auth:     config.AuthConfig{Mode: "none"},
+	}, ServerOptions{})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	ctx1, release1, err := srv.startNodeRun(context.Background(), "web", protocol.ActiveDeploy{
+		DeployID:  "d1",
+		Phase:     protocol.PhaseBuild,
+		Rev:       "aaaa1111",
+		StartedAt: time.Now().UTC(),
+	}, false)
+	if err != nil {
+		t.Fatalf("first startNodeRun: %v", err)
+	}
+
+	if active := srv.activeDeployFor("web"); active == nil || active.DeployID != "d1" || active.Phase != protocol.PhaseBuild {
+		t.Fatalf("unexpected active deploy: %+v", active)
+	}
+
+	// Second deploy without cancelExisting must fail fast.
+	if _, _, err := srv.startNodeRun(context.Background(), "web", protocol.ActiveDeploy{DeployID: "d2", Phase: protocol.PhaseEval}, false); err == nil {
+		t.Fatalf("expected fail-fast error when deploy already in progress")
+	}
+
+	// Second deploy with cancelExisting cancels d1 and takes over once d1 releases.
+	go func() {
+		<-ctx1.Done()
+		release1()
+	}()
+	ctx2, release2, err := srv.startNodeRun(context.Background(), "web", protocol.ActiveDeploy{
+		DeployID:  "d2",
+		Phase:     protocol.PhaseEval,
+		Rev:       "bbbb2222",
+		StartedAt: time.Now().UTC(),
+	}, true)
+	if err != nil {
+		t.Fatalf("replace startNodeRun: %v", err)
+	}
+	defer release2()
+	if ctx1.Err() == nil {
+		t.Fatalf("expected d1 context to be canceled")
+	}
+	if ctx2.Err() != nil {
+		t.Fatalf("expected d2 context to be active")
+	}
+
+	// Once d2 enters PhaseActivate, --replace must refuse to cancel mid-activation.
+	srv.setNodePhase("web", "d2", protocol.PhaseActivate)
+	if _, _, err := srv.startNodeRun(context.Background(), "web", protocol.ActiveDeploy{DeployID: "d3", Phase: protocol.PhaseEval}, true); err == nil {
+		t.Fatalf("expected error refusing to cancel mid-activation deploy")
+	}
+}

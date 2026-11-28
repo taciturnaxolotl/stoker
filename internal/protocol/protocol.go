@@ -105,10 +105,20 @@ type PendingState struct {
 // --- Coordinator API ---
 
 type DeployRequest struct {
-	Rev    string   `json:"rev,omitempty"`
-	Nodes  []string `json:"nodes,omitempty"`
-	DryRun bool     `json:"dry_run,omitempty"`
-	Force  bool     `json:"force,omitempty"`
+	Rev              string   `json:"rev,omitempty"`
+	Nodes            []string `json:"nodes,omitempty"`
+	DryRun           bool     `json:"dry_run,omitempty"`
+	Force            bool     `json:"force,omitempty"`
+	CancelInProgress bool     `json:"cancel_in_progress,omitempty"`
+}
+
+// ActiveDeploy describes an in-progress deploy or rollback tracked by the coordinator.
+type ActiveDeploy struct {
+	DeployID    string     `json:"deploy_id"`
+	Phase       EventPhase `json:"phase"`
+	Rev         string     `json:"rev,omitempty"`
+	TriggeredBy string     `json:"triggered_by,omitempty"`
+	StartedAt   time.Time  `json:"started_at"`
 }
 
 type DiffRequest struct {
@@ -160,6 +170,7 @@ type NodeStatusSummary struct {
 	LastRev       string        `json:"last_rev,omitempty"`
 	LastDeployAt  *time.Time    `json:"last_deploy_at,omitempty"`
 	LastStatus    string        `json:"last_status,omitempty"`
+	Active        *ActiveDeploy `json:"active,omitempty"`
 	Pending       *PendingState `json:"pending,omitempty"`
 	UptimeSeconds int64         `json:"uptime_seconds,omitempty"`
 	Error         string        `json:"error,omitempty"`

@@ -443,6 +443,18 @@ func renderStatus(rawOut io.Writer, resp *protocol.FleetStatusResponse) {
 		case !n.Reachable:
 			icon = styleErr.Render("✗")
 			stateNote = styleErrDim.Render("unreachable")
+		case n.Active != nil:
+			icon = styleWarn.Render("◐")
+			elapsed := time.Since(n.Active.StartedAt).Round(time.Second)
+			if elapsed < 0 {
+				elapsed = 0
+			}
+			parts := []string{string(n.Active.Phase)}
+			if n.Active.Rev != "" {
+				parts = append(parts, shortRev(n.Active.Rev))
+			}
+			parts = append(parts, elapsed.String())
+			stateNote = styleWarn.Render(strings.Join(parts, " · "))
 		case n.Pending != nil:
 			icon = styleWarn.Render("◐")
 			stateNote = styleWarn.Render(string(n.Pending.Status))
@@ -481,10 +493,7 @@ func renderStatus(rawOut io.Writer, resp *protocol.FleetStatusResponse) {
 }
 
 func formatRelativeTime(t time.Time) string {
-	d := time.Since(t)
-	if d < 0 {
-		d = 0
-	}
+	d := max(time.Since(t), 0)
 	switch {
 	case d < time.Minute:
 		return "just now"

@@ -8,9 +8,87 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"tangled.org/dunkirk.sh/stoker/internal/config"
+	"tangled.org/dunkirk.sh/stoker/internal/protocol"
 )
+
+type activeNodeRun struct {
+	info   protocol.ActiveDeploy
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+func (s *Server) startNodeRun(ctx context.Context, node string, info protocol.ActiveDeploy, cancelExisting bool) (context.Context, func(), error) {
+	for {
+		s.activeMu.Lock()
+		cur, exists := s.active[node]
+		if !exists {
+			runCtx, cancel := context.WithCancel(ctx)
+			run := &activeNodeRun{
+				info:   info,
+				cancel: cancel,
+				done:   make(chan struct{}),
+			}
+			s.active[node] = run
+			s.activeMu.Unlock()
+
+			var once sync.Once
+			release := func() {
+				once.Do(func() {
+					cancel()
+					s.activeMu.Lock()
+					if s.active[node] == run {
+						delete(s.active, node)
+					}
+					s.activeMu.Unlock()
+					close(run.done)
+				})
+			}
+			return runCtx, release, nil
+		}
+
+		curInfo := cur.info
+		curCancel := cur.cancel
+		curDone := cur.done
+		s.activeMu.Unlock()
+
+		if !cancelExisting {
+			return nil, nil, fmt.Errorf("deploy already in progress (%s, started %s ago); pass --replace to cancel it",
+				curInfo.Phase, time.Since(curInfo.StartedAt).Round(time.Second))
+		}
+		if curInfo.Phase == protocol.PhaseActivate || curInfo.Phase == protocol.PhaseConfirm {
+			return nil, nil, fmt.Errorf("deploy is already in %s phase; cannot cancel mid-activation", curInfo.Phase)
+		}
+
+		curCancel()
+		select {
+		case <-curDone:
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		}
+	}
+}
+
+func (s *Server) setNodePhase(node, deployID string, phase protocol.EventPhase) {
+	s.activeMu.Lock()
+	if cur, ok := s.active[node]; ok && cur.info.DeployID == deployID {
+		cur.info.Phase = phase
+	}
+	s.activeMu.Unlock()
+}
+
+func (s *Server) activeDeployFor(node string) *protocol.ActiveDeploy {
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	cur, ok := s.active[node]
+	if !ok {
+		return nil
+	}
+	cp := cur.info
+	return &cp
+}
 
 func (s *Server) loadNodes(ctx context.Context, sha string) (map[string]config.NodeConfig, error) {
 	merged := make(map[string]config.NodeConfig, len(s.cfg.Nodes))
@@ -45,23 +123,6 @@ func (s *Server) loadNodes(ctx context.Context, sha string) (map[string]config.N
 	}
 	maps.Copy(merged, s.cfg.Nodes)
 	return merged, nil
-}
-
-func (s *Server) acquireNodeLock(ctx context.Context, name string) (func(), error) {
-	s.nodeLocksMu.Lock()
-	sem, ok := s.nodeLocks[name]
-	if !ok {
-		sem = make(chan struct{}, 1)
-		s.nodeLocks[name] = sem
-	}
-	s.nodeLocksMu.Unlock()
-
-	select {
-	case sem <- struct{}{}:
-		return func() { <-sem }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
 }
 
 func forEachNode[T any](limit int, nodes []config.NodeConfig, fn func(config.NodeConfig) T) []T {

@@ -34,8 +34,8 @@ type Server struct {
 	healthClient *http.Client
 	history      *HistoryStore
 
-	nodeLocksMu sync.Mutex
-	nodeLocks   map[string]chan struct{}
+	activeMu sync.Mutex
+	active   map[string]*activeNodeRun
 
 	pollInterval time.Duration
 }
@@ -86,7 +86,7 @@ func NewServer(cfg *config.CoordinatorConfig, opts ServerOptions) (*Server, erro
 		agents:       agents,
 		healthClient: healthClient,
 		history:      history,
-		nodeLocks:    make(map[string]chan struct{}),
+		active:       make(map[string]*activeNodeRun),
 		pollInterval: poll,
 	}, nil
 }
@@ -135,6 +135,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			System:   node.System,
 			Platform: node.Platform,
 			Role:     node.Role,
+			Active:   s.activeDeployFor(node.Name),
 		}
 		if h, ok := latest[node.Name]; ok {
 			ts := h.Timestamp
@@ -307,13 +308,19 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 
 	results := forEachNode(s.cfg.DeployConcurrency, targets, func(n config.NodeConfig) protocol.RollbackNodeResult {
 		start := time.Now()
-		release, err := s.acquireNodeLock(r.Context(), n.Name)
+		rbID := "rollback-" + newDeployID()
+		rbCtx, release, err := s.startNodeRun(r.Context(), n.Name, protocol.ActiveDeploy{
+			DeployID:    rbID,
+			Phase:       protocol.PhaseRollback,
+			TriggeredBy: caller,
+			StartedAt:   start.UTC(),
+		}, true)
 		if err != nil {
 			return protocol.RollbackNodeResult{Node: n.Name, Status: "failed", Error: err.Error()}
 		}
 		defer release()
 
-		resp, err := s.agents.Rollback(r.Context(), n)
+		resp, err := s.agents.Rollback(rbCtx, n)
 		res := protocol.RollbackNodeResult{Node: n.Name}
 		if err != nil {
 			res.Status = "failed"

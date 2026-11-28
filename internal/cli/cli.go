@@ -115,10 +115,11 @@ Point the CLI at your coordinator with --coordinator, STOKER_COORDINATOR, or you
 func newDeployCmd() *cobra.Command {
 	cf := &clientFlags{}
 	var (
-		nodes  []string
-		rev    string
-		dryRun bool
-		force  bool
+		nodes   []string
+		rev     string
+		dryRun  bool
+		force   bool
+		replace bool
 	)
 	cmd := &cobra.Command{
 		Use:     "deploy [node...]",
@@ -127,7 +128,7 @@ func newDeployCmd() *cobra.Command {
 		Example: `  stoker deploy
   stoker deploy --node web1,web2
   stoker deploy --rev main --dry-run
-  stoker deploy --force web1`,
+  stoker deploy --replace web1`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			client, err := cf.client()
 			if err != nil {
@@ -142,10 +143,11 @@ func newDeployCmd() *cobra.Command {
 			}
 
 			ok, err := client.Deploy(cmd.Context(), protocol.DeployRequest{
-				Rev:    rev,
-				Nodes:  slices.Concat(nodes, args),
-				DryRun: dryRun,
-				Force:  force,
+				Rev:              rev,
+				Nodes:            slices.Concat(nodes, args),
+				DryRun:           dryRun,
+				Force:            force,
+				CancelInProgress: replace,
 			}, func(ev protocol.Event) {
 				if cf.asJSON {
 					_ = enc.Encode(ev)
@@ -168,6 +170,7 @@ func newDeployCmd() *cobra.Command {
 	f.StringVar(&rev, "rev", "", "git branch, tag, or commit SHA (defaults to coordinator default_branch)")
 	f.BoolVar(&dryRun, "dry-run", false, "evaluate and show changes without building or activating")
 	f.BoolVar(&force, "force", false, "deploy even if target store path matches current system")
+	f.BoolVar(&replace, "replace", false, "cancel an in-progress eval/build on the target node and supersede it")
 	return cmd
 }
 
