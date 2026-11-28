@@ -184,10 +184,10 @@ type CoordinatorConfig struct {
 	RepoURL           string                `toml:"repo_url"`
 	DefaultBranch     string                `toml:"default_branch"`
 	AllowedBranches   []string              `toml:"allowed_branches"`
-	Workdir           string                `toml:"workdir"`
-	StateDir          string                `toml:"state_dir"`
-	CachePushCmd      []string              `toml:"cache_push_cmd"`
-	EvalConcurrency   int                   `toml:"eval_concurrency"`
+	Workdir               string                `toml:"workdir"`
+	StateDir              string                `toml:"state_dir"`
+	PushCacheOnLocalBuild bool                  `toml:"push_cache_on_local_build"`
+	EvalConcurrency       int                   `toml:"eval_concurrency"`
 	DeployConcurrency int                   `toml:"deploy_concurrency"`
 	HistoryLimit      int                   `toml:"history_limit"`
 	NodesFile         string                `toml:"nodes_file"`
@@ -236,6 +236,9 @@ func (c *CoordinatorConfig) Normalize() error {
 	var err error
 	if c.AgentToken, err = resolveToken("agent_token_file", c.AgentToken, c.AgentTokenFile); err != nil {
 		return err
+	}
+	if c.NodesFile != "" && !filepath.IsAbs(c.NodesFile) && c.RepoURL == "" {
+		return fmt.Errorf("repo-relative nodes_file %q requires repo_url", c.NodesFile)
 	}
 	if err := c.Auth.Normalize(); err != nil {
 		return err

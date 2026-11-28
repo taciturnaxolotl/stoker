@@ -1,0 +1,90 @@
+package nix
+
+import (
+	"testing"
+)
+
+func TestValidateStorePath(t *testing.T) {
+	valid := []string{
+		"/nix/store/0123456789abcdfghijklmnpqrsvwxyz-nixos-system-host-24.11",
+		"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-foo.drv",
+	}
+	for _, p := range valid {
+		if err := ValidateStorePath(p); err != nil {
+			t.Errorf("ValidateStorePath(%q) unexpected error: %v", p, err)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"/etc/passwd",
+		"/nix/store/../etc/passwd",
+		"/nix/store/short-foo",
+		"/nix/store/0123456789abcdfghijklmnpqrsvwxyz-foo/bar",
+		"/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-has-invalid-e",
+	}
+	for _, p := range invalid {
+		if err := ValidateStorePath(p); err == nil {
+			t.Errorf("ValidateStorePath(%q) expected error, got nil", p)
+		}
+	}
+}
+
+func TestToplevelTarget(t *testing.T) {
+	if got := ToplevelTarget("git+file:///repo?rev=abc", "nixosConfigurations.web"); got != "git+file:///repo?rev=abc#nixosConfigurations.web.config.system.build.toplevel" {
+		t.Fatalf("got %q", got)
+	}
+	if got := ToplevelTarget("git+file:///repo?rev=abc", "nixosConfigurations.web.config.system.build.toplevel"); got != "git+file:///repo?rev=abc#nixosConfigurations.web.config.system.build.toplevel" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestParseDryRunAndLightBuild(t *testing.T) {
+	sample := `
+these 3 derivations will be built:
+  /nix/store/0123456789abcdfghijklmnpqrsvwxyz-etc.drv
+  /nix/store/0123456789abcdfghijklmnpqrsvwxyz-unit-stoker-agent.service.drv
+  /nix/store/0123456789abcdfghijklmnpqrsvwxyz-nixos-system-vps-25.05.drv
+these 2 paths will be fetched (12.00 MiB download):
+  /nix/store/0123456789abcdfghijklmnpqrsvwxyz-ripgrep-14.1.0
+`
+	drvs := ParseDryRunDrvs(sample)
+	if len(drvs) != 3 {
+		t.Fatalf("got %d drvs, want 3: %v", len(drvs), drvs)
+	}
+
+	if ok, reason := IsLightBuild(drvs, 25); !ok {
+		t.Fatalf("expected light build, got false (%s)", reason)
+	}
+	if ok, _ := IsLightBuild(drvs, 0); ok {
+		t.Fatalf("budget=0 must force offload when derivations need building")
+	}
+
+	heavy := append(drvs, "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-rustc-1.85.0.drv")
+	if ok, _ := IsLightBuild(heavy, 25); ok {
+		t.Fatalf("expected heavy derivation to trigger offload")
+	}
+}
+
+func TestComputeClosureDiff(t *testing.T) {
+	from := []string{
+		"/nix/store/0123456789abcdfghijklmnpqrsvwxyz-curl-8.9.0",
+		"/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssl-3.0.14",
+		"/nix/store/0123456789abcdfghijklmnpqrsvwxyz-oldpkg-1.0.0",
+	}
+	to := []string{
+		"/nix/store/0123456789abcdfghijklmnpqrsvwxyz-curl-8.10.1",
+		"/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssl-3.0.14",
+		"/nix/store/0123456789abcdfghijklmnpqrsvwxyz-newpkg-2.3.4",
+	}
+	diff := ComputeClosureDiff(from, to)
+	if len(diff.Added) != 1 || diff.Added[0].Name != "newpkg" {
+		t.Fatalf("unexpected added: %+v", diff.Added)
+	}
+	if len(diff.Removed) != 1 || diff.Removed[0].Name != "oldpkg" {
+		t.Fatalf("unexpected removed: %+v", diff.Removed)
+	}
+	if len(diff.Updated) != 1 || diff.Updated[0].Name != "curl" || diff.Updated[0].OldVersion != "8.9.0" || diff.Updated[0].NewVersion != "8.10.1" {
+		t.Fatalf("unexpected updated: %+v", diff.Updated)
+	}
+}

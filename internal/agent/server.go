@@ -169,7 +169,18 @@ func (s *Server) handleBuild(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.PushCache && len(s.cfg.CachePushCmd) > 0 {
+	if req.RequireCachePush {
+		if len(s.cfg.CachePushCmd) == 0 {
+			emit(protocol.BuildEvent{Type: protocol.BuildEventError, Error: "offloaded build requires cache_push_cmd on builder agent, but none is configured"})
+			return
+		}
+		emit(protocol.BuildEvent{Type: protocol.BuildEventLog, Line: fmt.Sprintf("pushing %s to binary cache", outPath)})
+		if err := s.nixRunner.PushCache(r.Context(), s.cfg.CachePushCmd, outPath); err != nil {
+			emit(protocol.BuildEvent{Type: protocol.BuildEventError, Error: fmt.Sprintf("cache push failed: %v", err)})
+			return
+		}
+		emit(protocol.BuildEvent{Type: protocol.BuildEventLog, Line: "cache push complete"})
+	} else if req.PushCache && len(s.cfg.CachePushCmd) > 0 {
 		go func(p string) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 			defer cancel()

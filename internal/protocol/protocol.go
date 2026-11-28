@@ -207,12 +207,13 @@ type AgentStatusResponse struct {
 }
 
 type BuildRequest struct {
-	RepoURL   string `json:"repo_url,omitempty"`
-	Rev       string `json:"rev,omitempty"`
-	FlakeAttr string `json:"flake_attr,omitempty"`
-	DrvPath   string `json:"drv_path,omitempty"`
-	System    string `json:"system,omitempty"`
-	PushCache bool   `json:"push_cache,omitempty"`
+	RepoURL          string `json:"repo_url,omitempty"`
+	Rev              string `json:"rev,omitempty"`
+	FlakeAttr        string `json:"flake_attr,omitempty"`
+	DrvPath          string `json:"drv_path,omitempty"`
+	System           string `json:"system,omitempty"`
+	PushCache        bool   `json:"push_cache,omitempty"`
+	RequireCachePush bool   `json:"require_cache_push,omitempty"`
 }
 
 type BuildEvent struct {
