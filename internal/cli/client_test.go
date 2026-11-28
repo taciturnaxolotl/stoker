@@ -59,3 +59,13 @@ func TestDeployTruncatedStreamReturnsError(t *testing.T) {
 		t.Fatalf("expected error when deploy stream ends without done event")
 	}
 }
+
+func TestUIFormatHelpers(t *testing.T) {
+	if got := shortStoreName("/nix/store/h69nk9w7wxgq4mjiqinzbcjhmya0k8dv-darwin-system-26.05.d31953c"); got != "darwin-system-26.05.d31953c" {
+		t.Fatalf("shortStoreName = %q", got)
+	}
+	rawErr := `agent terebithia GET http://terebithia:7421/status: Get "http://terebithia:7421/status": dial tcp 100.105.182.50:7421: connect: connection refused`
+	if got := cleanError(rawErr); got != "connection refused" {
+		t.Fatalf("cleanError = %q, want %q", got, "connection refused")
+	}
+}

@@ -256,16 +256,16 @@ func isCheapDrv(drv string) bool {
 }
 
 // Build realizes either a flake attribute or a concrete .drv path, streaming
-// log lines via onLine.
+// compact nom-style progress lines via onLine.
 func (r *CLIRunner) Build(ctx context.Context, flakeRef, flakeAttr, drvPath string, onLine func(string)) (string, int, error) {
 	var args []string
 	if drvPath != "" {
 		if err := ValidateDrvPath(drvPath); err != nil {
 			return "", 0, err
 		}
-		args = []string{"build", "--no-link", "--print-out-paths", drvPath + "^out"}
+		args = []string{"build", "--no-link", "--print-out-paths", "--log-format", "internal-json", "-v", drvPath + "^out"}
 	} else {
-		args = []string{"build", "--no-link", "--print-out-paths", ToplevelTarget(flakeRef, flakeAttr)}
+		args = []string{"build", "--no-link", "--print-out-paths", "--log-format", "internal-json", "-v", ToplevelTarget(flakeRef, flakeAttr)}
 	}
 
 	cmd := r.nixCmd(ctx, args...)
@@ -282,15 +282,13 @@ func (r *CLIRunner) Build(ctx context.Context, flakeRef, flakeAttr, drvPath stri
 	}
 
 	var (
-		outLines  []string
-		builtDrvs int
-		mu        sync.Mutex
-		wg        sync.WaitGroup
+		outLines []string
+		tracker  = NewLogTracker()
+		mu       sync.Mutex
+		wg       sync.WaitGroup
 	)
 
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		scanLinesDrain(stdoutPipe, func(line string) {
 			line = strings.TrimSpace(line)
 			if line != "" {
@@ -299,22 +297,17 @@ func (r *CLIRunner) Build(ctx context.Context, flakeRef, flakeAttr, drvPath stri
 				mu.Unlock()
 			}
 		})
-	}()
-	go func() {
-		defer wg.Done()
+	})
+	wg.Go(func() {
 		scanLinesDrain(stderrPipe, func(line string) {
-			if strings.HasPrefix(strings.TrimSpace(line), "building '/nix/store/") {
-				mu.Lock()
-				builtDrvs++
-				mu.Unlock()
-			}
-			if onLine != nil {
-				onLine(line)
+			if msg, ok := tracker.ParseLine(line); ok && onLine != nil {
+				onLine(msg)
 			}
 		})
-	}()
+	})
 
 	wg.Wait()
+	builtDrvs := tracker.BuiltCount()
 	if err := cmd.Wait(); err != nil {
 		return "", builtDrvs, fmt.Errorf("nix build failed: %w", err)
 	}

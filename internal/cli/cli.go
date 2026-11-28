@@ -132,8 +132,12 @@ func newDeployCmd() *cobra.Command {
 				return err
 			}
 			out := cmd.OutOrStdout()
-			tw := termWriter(out)
 			enc := json.NewEncoder(out)
+			var ui *deployUI
+			if !cf.asJSON {
+				ui = newDeployUI(out)
+				defer ui.Close()
+			}
 
 			ok, err := client.Deploy(cmd.Context(), protocol.DeployRequest{
 				Rev:    rev,
@@ -145,7 +149,7 @@ func newDeployCmd() *cobra.Command {
 					_ = enc.Encode(ev)
 					return
 				}
-				renderEvent(tw, ev)
+				ui.HandleEvent(ev)
 			})
 			if err != nil {
 				return err
@@ -182,9 +186,11 @@ func newDiffCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			resp, err := client.Diff(cmd.Context(), protocol.DiffRequest{
-				Rev:   rev,
-				Nodes: slices.Concat(nodes, args),
+			resp, err := withSpinner(cmd.ErrOrStderr(), !cf.asJSON, "evaluating flake diff…", func() (*protocol.DiffResponse, error) {
+				return client.Diff(cmd.Context(), protocol.DiffRequest{
+					Rev:   rev,
+					Nodes: slices.Concat(nodes, args),
+				})
 			})
 			if err != nil {
 				return err
@@ -192,7 +198,7 @@ func newDiffCmd() *cobra.Command {
 			if cf.asJSON {
 				return writePrettyJSON(cmd.OutOrStdout(), resp)
 			}
-			renderDiff(termWriter(cmd.OutOrStdout()), resp)
+			renderDiff(cmd.OutOrStdout(), resp)
 			return nil
 		},
 	}
@@ -215,14 +221,16 @@ func newStatusCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			resp, err := client.Status(cmd.Context())
+			resp, err := withSpinner(cmd.ErrOrStderr(), !cf.asJSON, "querying fleet status…", func() (*protocol.FleetStatusResponse, error) {
+				return client.Status(cmd.Context())
+			})
 			if err != nil {
 				return err
 			}
 			if cf.asJSON {
 				return writePrettyJSON(cmd.OutOrStdout(), resp)
 			}
-			renderStatus(termWriter(cmd.OutOrStdout()), resp)
+			renderStatus(cmd.OutOrStdout(), resp)
 			return nil
 		},
 	}
@@ -242,7 +250,9 @@ func newRollbackCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			resp, err := client.Rollback(cmd.Context(), args)
+			resp, err := withSpinner(cmd.ErrOrStderr(), !cf.asJSON, "rolling back…", func() (*protocol.RollbackResponse, error) {
+				return client.Rollback(cmd.Context(), args)
+			})
 			if err != nil {
 				return err
 			}
@@ -257,7 +267,7 @@ func newRollbackCmd() *cobra.Command {
 					return err
 				}
 			} else {
-				renderRollback(termWriter(cmd.OutOrStdout()), resp)
+				renderRollback(cmd.OutOrStdout(), resp)
 			}
 			if anyErr {
 				return errSilentExit
@@ -285,14 +295,16 @@ func newHistoryCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			entries, err := client.History(cmd.Context(), node, limit)
+			entries, err := withSpinner(cmd.ErrOrStderr(), !cf.asJSON, "fetching history…", func() ([]protocol.HistoryEntry, error) {
+				return client.History(cmd.Context(), node, limit)
+			})
 			if err != nil {
 				return err
 			}
 			if cf.asJSON {
 				return writePrettyJSON(cmd.OutOrStdout(), entries)
 			}
-			renderHistory(termWriter(cmd.OutOrStdout()), entries)
+			renderHistory(cmd.OutOrStdout(), entries)
 			return nil
 		},
 	}

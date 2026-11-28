@@ -88,3 +88,25 @@ func TestComputeClosureDiff(t *testing.T) {
 		t.Fatalf("unexpected updated: %+v", diff.Updated)
 	}
 }
+
+func TestLogTrackerInternalJSON(t *testing.T) {
+	tr := NewLogTracker()
+
+	line, ok := tr.ParseLine(`@nix {"action":"start","id":10,"type":105,"fields":["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-stoker-0.1.drv",""],"text":"building '/nix/store/0123456789abcdfghijklmnpqrsvwxyz-stoker-0.1.drv'"}`)
+	if !ok || line != "↑ 1  building stoker-0.1" {
+		t.Fatalf("start build: ok=%v line=%q", ok, line)
+	}
+
+	line, ok = tr.ParseLine(`@nix {"action":"result","id":10,"type":104,"fields":["buildPhase"]}`)
+	if !ok || line != "↑ 1  building stoker-0.1 (buildPhase)" {
+		t.Fatalf("setPhase: ok=%v line=%q", ok, line)
+	}
+
+	if _, ok := tr.ParseLine(`@nix {"action":"result","id":10,"type":101,"fields":["noisy compiler output"]}`); ok {
+		t.Fatalf("expected raw build log line to be suppressed")
+	}
+
+	if tr.BuiltCount() != 1 {
+		t.Fatalf("BuiltCount = %d, want 1", tr.BuiltCount())
+	}
+}
