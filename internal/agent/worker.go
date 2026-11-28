@@ -11,6 +11,8 @@ import (
 	"tangled.org/dunkirk.sh/stoker/internal/protocol"
 )
 
+const rollbackTimeout = 5 * time.Minute
+
 // RunActivate executes the detached activation flow for the pending deploy.
 func RunActivate(ctx context.Context, state *StateStore, plat Platform, nixRunner nix.Runner, selfBin string, activationTimeout time.Duration, log io.Writer) error {
 	if log == nil {
@@ -29,7 +31,6 @@ func RunActivate(ctx context.Context, state *StateStore, plat Platform, nixRunne
 		return fmt.Errorf("no pending state found at %s", state.PendingPath())
 	}
 
-	// Arm independent watchdog before touching the system.
 	watchdogUnit := "stoker-watchdog-" + pending.DeployID
 	watchdogArgs := []string{
 		"watchdog",
@@ -43,25 +44,25 @@ func RunActivate(ctx context.Context, state *StateStore, plat Platform, nixRunne
 		return failPendingLocked(state, pending.DeployID, fmt.Errorf("arm watchdog: %w", err), log)
 	}
 
-	var aborted bool
-	if err := state.WithLock(func() error {
-		cur, err := state.ReadPending()
-		if err != nil || cur == nil || cur.DeployID != pending.DeployID || cur.Status != protocol.ActivationActivating {
-			aborted = true
-			return err
+	var active bool
+	updated, err := state.UpdatePending(pending.DeployID, func(cur *protocol.PendingState) (bool, error) {
+		if cur.Status != protocol.ActivationActivating {
+			return false, nil
 		}
 		cur.WatchdogUnit = watchdogUnit
 		cur.WatchdogPID = watchdogPID
-		pending = cur
-		return state.WritePending(cur)
-	}); err != nil {
+		active = true
+		return true, nil
+	})
+	if err != nil {
 		plat.StopDetached(watchdogUnit, watchdogPID)
 		return fmt.Errorf("record watchdog info: %w", err)
 	}
-	if aborted {
+	if !active || updated == nil {
 		plat.StopDetached(watchdogUnit, watchdogPID)
 		return nil
 	}
+	pending = updated
 
 	actCtx := ctx
 	var cancel context.CancelFunc
@@ -78,7 +79,6 @@ func RunActivate(ctx context.Context, state *StateStore, plat Platform, nixRunne
 		return failPendingLocked(state, pending.DeployID, fmt.Errorf("realize target: %w", err), log)
 	}
 
-	// Compute closure diff once before switching (best-effort).
 	var diff *protocol.ClosureDiff
 	if pending.PreviousPath != "" {
 		if d, err := nixRunner.ClosureDiff(actCtx, pending.PreviousPath, pending.TargetPath); err == nil {
@@ -90,7 +90,7 @@ func RunActivate(ctx context.Context, state *StateStore, plat Platform, nixRunne
 	if err := plat.Activate(actCtx, pending.TargetPath, pending.TwoStage, log); err != nil {
 		fmt.Fprintf(log, "[stoker] activation failed (%v), rolling back immediately to %s\n", err, pending.PreviousPath)
 		plat.StopDetached(watchdogUnit, watchdogPID)
-		return rollbackClaimed(context.Background(), state, plat, pending.DeployID, fmt.Errorf("activation failed: %w", err), diff, log)
+		return rollbackClaimed(state, plat, pending.DeployID, fmt.Errorf("activation failed: %w", err), diff, log)
 	}
 
 	confirmTimeout := pending.ConfirmTimeout.Duration
@@ -98,20 +98,15 @@ func RunActivate(ctx context.Context, state *StateStore, plat Platform, nixRunne
 		confirmTimeout = 60 * time.Second
 	}
 	var deadline time.Time
-	err = state.WithLock(func() error {
-		cur, err := state.ReadPending()
-		if err != nil {
-			return err
-		}
-		// Do not clobber if a manual rollback or watchdog already took over.
-		if cur == nil || cur.DeployID != pending.DeployID || cur.Status != protocol.ActivationActivating {
-			return nil
+	_, err = state.UpdatePending(pending.DeployID, func(cur *protocol.PendingState) (bool, error) {
+		if cur.Status != protocol.ActivationActivating {
+			return false, nil
 		}
 		cur.Status = protocol.ActivationAwaitingConfirm
 		cur.ConfirmDeadline = time.Now().UTC().Add(confirmTimeout)
 		cur.Diff = diff
 		deadline = cur.ConfirmDeadline
-		return state.WritePending(cur)
+		return true, nil
 	})
 	if err != nil {
 		return fmt.Errorf("write awaiting_confirm state: %w", err)
@@ -144,13 +139,10 @@ func RunWatchdog(ctx context.Context, state *StateStore, plat Platform, deployID
 			if err != nil {
 				return err
 			}
-			if p == nil || p.DeployID != deployID {
-				done = true
-				return nil
-			}
-			switch p.Status {
-			case protocol.ActivationConfirming, protocol.ActivationConfirmed,
-				protocol.ActivationRollingBack, protocol.ActivationRolledBack, protocol.ActivationFailed:
+			if p == nil || p.DeployID != deployID ||
+				!p.Status.IsActive() ||
+				p.Status == protocol.ActivationConfirming ||
+				p.Status == protocol.ActivationRollingBack {
 				done = true
 				return nil
 			}
@@ -173,7 +165,7 @@ func RunWatchdog(ctx context.Context, state *StateStore, plat Platform, deployID
 			fmt.Fprintf(log, "[stoker-watchdog] deadline %s expired for deploy %s; stopping activator and rolling back to %s\n",
 				expired.ConfirmDeadline.Format(time.RFC3339), deployID, expired.PreviousPath)
 			plat.StopDetached(expired.ActivatorUnit, expired.ActivatorPID)
-			return finishRollback(context.Background(), state, plat, expired,
+			return finishRollback(state, plat, expired,
 				fmt.Errorf("confirmation deadline expired (%s)", expired.ConfirmDeadline.Format(time.RFC3339)),
 				log)
 		}
@@ -198,39 +190,37 @@ func failPendingLocked(state *StateStore, deployID string, cause error, log io.W
 	return cause
 }
 
-func rollbackClaimed(ctx context.Context, state *StateStore, plat Platform, deployID string, cause error, diff *protocol.ClosureDiff, log io.Writer) error {
+func rollbackClaimed(state *StateStore, plat Platform, deployID string, cause error, diff *protocol.ClosureDiff, log io.Writer) error {
 	var claimed *protocol.PendingState
-	_ = state.WithLock(func() error {
-		cur, err := state.ReadPending()
-		if err != nil || cur == nil || cur.DeployID != deployID {
-			return err
-		}
+	_, _ = state.UpdatePending(deployID, func(cur *protocol.PendingState) (bool, error) {
 		if cur.Status == protocol.ActivationRollingBack || cur.Status == protocol.ActivationConfirming {
-			return nil
+			return false, nil
 		}
 		cur.Status = protocol.ActivationRollingBack
 		if diff != nil {
 			cur.Diff = diff
 		}
-		if err := state.WritePending(cur); err != nil {
-			return err
-		}
 		claimed = cur
-		return nil
+		return true, nil
 	})
 	if claimed == nil {
 		return cause
 	}
-	return finishRollback(ctx, state, plat, claimed, cause, log)
+	return finishRollback(state, plat, claimed, cause, log)
 }
 
-func finishRollback(ctx context.Context, state *StateStore, plat Platform, pending *protocol.PendingState, cause error, log io.Writer) error {
+func finishRollback(state *StateStore, plat Platform, pending *protocol.PendingState, cause error, log io.Writer) error {
+	rbCtx, cancel := context.WithTimeout(context.Background(), rollbackTimeout)
+	defer cancel()
+
 	var rbErr error
 	if pending.PreviousPath != "" {
-		rbErr = plat.Rollback(ctx, pending.PreviousPath, log)
+		rbErr = plat.Rollback(rbCtx, pending.PreviousPath, log)
 	}
 	errMsg := cause.Error()
+	finalStatus := protocol.ActivationRolledBack
 	if rbErr != nil {
+		finalStatus = protocol.ActivationFailed
 		errMsg = fmt.Sprintf("%s (rollback error: %v)", errMsg, rbErr)
 		fmt.Fprintf(log, "[stoker] rollback error: %v\n", rbErr)
 	} else {
@@ -238,7 +228,7 @@ func finishRollback(ctx context.Context, state *StateStore, plat Platform, pendi
 	}
 
 	_ = state.WithLock(func() error {
-		return state.FinishPending(pending, protocol.ActivationRolledBack, errMsg)
+		return state.FinishPending(pending, finalStatus, errMsg)
 	})
 	if rbErr != nil {
 		return fmt.Errorf("%w; rollback failed: %v", cause, rbErr)

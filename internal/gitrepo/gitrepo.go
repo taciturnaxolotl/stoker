@@ -18,11 +18,9 @@ var (
 	revPattern = regexp.MustCompile(`^[A-Za-z0-9._/@][A-Za-z0-9._/@+-]*$`)
 )
 
-// Repo manages a persistent warm git mirror without touching a mutable worktree.
-// Nix evaluates commits directly via `git+file://<dir>?rev=<sha>` and files at
-// a specific commit are read via `git show <sha>:<path>`.
+// Repo manages a warm no-checkout git mirror evaluated via git+file:// URLs.
 type Repo struct {
-	mu              sync.Mutex
+	mu              sync.RWMutex
 	repoURL         string
 	workdir         string
 	defaultBranch   string
@@ -46,17 +44,21 @@ func ValidateRev(rev string) error {
 	if rev == "" {
 		return nil
 	}
-	if strings.HasPrefix(rev, "-") || strings.Contains(rev, "..") || strings.Contains(rev, "@{") {
-		return fmt.Errorf("invalid revision %q", rev)
-	}
-	if !revPattern.MatchString(rev) {
+	if strings.HasPrefix(rev, "-") || strings.Contains(rev, "..") || strings.Contains(rev, "@{") || !revPattern.MatchString(rev) {
 		return fmt.Errorf("invalid revision %q", rev)
 	}
 	return nil
 }
 
-// FetchAndResolve fetches origin, enforces branch/reachability policy, and returns
-// the full 40-char commit SHA plus a concurrency-safe git+file flake reference.
+// FetchURL updates the mirror's remote URL and fetches rev under the repo lock.
+func (r *Repo) FetchURL(ctx context.Context, repoURL, rev string) (string, string, error) {
+	r.mu.Lock()
+	r.repoURL = repoURL
+	r.mu.Unlock()
+	return r.FetchAndResolve(ctx, rev)
+}
+
+// FetchAndResolve fetches origin, enforces branch policy, and returns (sha, flakeRef).
 func (r *Repo) FetchAndResolve(ctx context.Context, rev string) (sha string, flakeRef string, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -108,7 +110,33 @@ func (r *Repo) FetchAndResolve(ctx context.Context, rev string) (sha string, fla
 	return sha, fmt.Sprintf("git+file://%s?rev=%s", absDir, sha), nil
 }
 
-// ReadFileAt reads a repository-relative file at an exact commit without mutating the worktree.
+// ResolveLocal resolves rev from the already-cloned mirror without hitting the network.
+func (r *Repo) ResolveLocal(ctx context.Context, rev string) (string, error) {
+	r.mu.RLock()
+	gitDir := filepath.Join(r.workdir, ".git")
+	_, statErr := os.Stat(gitDir)
+	if statErr == nil {
+		target := strings.TrimSpace(rev)
+		if target == "" || target == "HEAD" {
+			target = r.defaultBranch
+		}
+		if err := ValidateRev(target); err != nil {
+			r.mu.RUnlock()
+			return "", err
+		}
+		sha, err := r.resolveRef(ctx, target)
+		r.mu.RUnlock()
+		if err == nil {
+			return sha, nil
+		}
+	} else {
+		r.mu.RUnlock()
+	}
+	sha, _, err := r.FetchAndResolve(ctx, rev)
+	return sha, err
+}
+
+// ReadFileAt reads a repo-relative file at an exact commit without mutating the worktree.
 func (r *Repo) ReadFileAt(ctx context.Context, sha, relPath string) ([]byte, error) {
 	if !shaPattern.MatchString(sha) {
 		return nil, fmt.Errorf("invalid commit sha %q", sha)
@@ -117,19 +145,9 @@ func (r *Repo) ReadFileAt(ctx context.Context, sha, relPath string) ([]byte, err
 	if strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, "../") || clean == ".." {
 		return nil, fmt.Errorf("invalid repo-relative path %q", relPath)
 	}
-	cmd := exec.CommandContext(ctx, "git", "show", sha+":"+clean)
-	cmd.Dir = r.workdir
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("git show %s:%s: %w: %s", sha, clean, err, strings.TrimSpace(stderr.String()))
-	}
-	return stdout.Bytes(), nil
-}
-
-func (r *Repo) Workdir() string {
-	return r.workdir
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.outputGitBytes(ctx, r.workdir, "show", sha+":"+clean)
 }
 
 func (r *Repo) effectiveAllowedBranches() []string {
@@ -191,16 +209,11 @@ func (r *Repo) reachableFromAllowed(ctx context.Context, sha string, allowed []s
 		if err == nil {
 			return true, nil
 		}
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-			continue
-		}
-		// Missing remote branch (exit 128) shouldn't stop checking other allowed branches,
-		// unless context was cancelled.
 		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 128 {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && (exitErr.ExitCode() == 1 || exitErr.ExitCode() == 128) {
 			continue
 		}
 		return false, fmt.Errorf("git merge-base for branch %q: %w: %s", b, err, strings.TrimSpace(stderr.String()))
@@ -209,11 +222,19 @@ func (r *Repo) reachableFromAllowed(ctx context.Context, sha string, allowed []s
 }
 
 func (r *Repo) runGit(ctx context.Context, dir string, args ...string) error {
-	_, err := r.outputGit(ctx, dir, args...)
+	_, err := r.outputGitBytes(ctx, dir, args...)
 	return err
 }
 
 func (r *Repo) outputGit(ctx context.Context, dir string, args ...string) (string, error) {
+	b, err := r.outputGitBytes(ctx, dir, args...)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(b)), nil
+}
+
+func (r *Repo) outputGitBytes(ctx context.Context, dir string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	if dir != "" {
 		cmd.Dir = dir
@@ -222,7 +243,7 @@ func (r *Repo) outputGit(ctx context.Context, dir string, args ...string) (strin
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+		return nil, fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
 	}
-	return strings.TrimSpace(stdout.String()), nil
+	return stdout.Bytes(), nil
 }

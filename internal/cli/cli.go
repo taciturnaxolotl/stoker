@@ -4,20 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
-	"os/signal"
-	"path/filepath"
-	"strings"
-	"syscall"
-	"text/tabwriter"
+	"slices"
 	"time"
 
+	"charm.land/fang/v2"
+	"github.com/spf13/cobra"
 	"golang.org/x/sync/errgroup"
 
 	"tangled.org/dunkirk.sh/stoker/internal/agent"
@@ -31,469 +28,433 @@ import (
 // Version is overridden at build time via -ldflags.
 var Version = "dev"
 
-func Run(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 {
-		printUsage(stderr)
-		return 2
-	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	var err error
-	switch args[0] {
-	case "deploy":
-		err = cmdDeploy(ctx, args[1:], stdout, stderr)
-	case "diff":
-		err = cmdDiff(ctx, args[1:], stdout, stderr)
-	case "status":
-		err = cmdStatus(ctx, args[1:], stdout, stderr)
-	case "rollback":
-		err = cmdRollback(ctx, args[1:], stdout, stderr)
-	case "history":
-		err = cmdHistory(ctx, args[1:], stdout, stderr)
-	case "coordinator":
-		err = cmdCoordinator(ctx, args[1:], stderr)
-	case "agent":
-		err = cmdAgent(ctx, args[1:], stderr)
-	case "activate-worker":
-		err = cmdActivateWorker(ctx, args[1:], stderr)
-	case "watchdog":
-		err = cmdWatchdog(ctx, args[1:], stderr)
-	case "version", "--version", "-v":
-		fmt.Fprintf(stdout, "stoker %s\n", Version)
-		return 0
-	case "help", "--help", "-h":
-		printUsage(stdout)
-		return 0
-	default:
-		fmt.Fprintf(stderr, "unknown command %q\n\n", args[0])
-		printUsage(stderr)
-		return 2
-	}
-
-	if err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
-			fmt.Fprintln(stderr, "interrupted")
-			return 130
-		}
-		if !errors.Is(err, errSilentExit) {
-			fmt.Fprintf(stderr, "error: %v\n", err)
-		}
-		return 1
-	}
-	return 0
-}
-
 var errSilentExit = errors.New("exit 1")
 
-func printUsage(w io.Writer) {
-	fmt.Fprint(w, `stoker - warm-store deployment orchestrator for NixOS and nix-darwin
-
-Usage:
-  stoker deploy       [--coordinator URL] [--node a,b] [--rev REF] [--dry-run] [--force] [--json]
-  stoker diff         [--coordinator URL] [--node a,b] [--rev REF] [--json]
-  stoker status       [--coordinator URL] [--json]
-  stoker rollback     [--coordinator URL] [--json] <node...>
-  stoker history      [--coordinator URL] [--node NAME] [--limit 20] [--json]
-  stoker coordinator  [--config /etc/stoker/coordinator.toml]
-  stoker agent        [--config /etc/stoker/agent.toml]
-  stoker version
-
-Environment:
-  STOKER_COORDINATOR  Coordinator address (e.g. coordinator:7420 or https://coordinator.example.com)
-  STOKER_TOKEN        Optional bearer token when coordinator uses auth.mode = "token"
-  STOKER_TOKEN_FILE   Optional path to bearer token file
-`)
-}
-
-type commonFlags struct {
+type clientFlags struct {
 	coordinator string
 	token       string
 	asJSON      bool
 }
 
-func newFlagSet(name string, stderr io.Writer) (*flag.FlagSet, *commonFlags) {
-	fs := flag.NewFlagSet(name, flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	c := &commonFlags{}
-	fs.StringVar(&c.coordinator, "coordinator", "", "coordinator address (or STOKER_COORDINATOR)")
-	fs.StringVar(&c.coordinator, "c", "", "coordinator address (shorthand)")
-	fs.StringVar(&c.token, "token", "", "optional bearer token (or STOKER_TOKEN)")
-	fs.BoolVar(&c.asJSON, "json", false, "output raw JSON")
-	return fs, c
+func (f *clientFlags) bind(cmd *cobra.Command) {
+	fl := cmd.Flags()
+	fl.StringVarP(&f.coordinator, "coordinator", "c", "", "coordinator address (or STOKER_COORDINATOR)")
+	fl.StringVar(&f.token, "token", "", "bearer token for auth.mode=token (or STOKER_TOKEN)")
+	fl.BoolVar(&f.asJSON, "json", false, "output raw JSON")
 }
 
-func (c *commonFlags) client() (*CoordinatorClient, error) {
+func (f *clientFlags) client() (*CoordinatorClient, error) {
 	cfg, err := LoadClientConfig()
 	if err != nil {
 		return nil, err
 	}
-	baseURL, err := ResolveCoordinatorURL(c.coordinator, cfg)
+	baseURL, err := ResolveCoordinatorURL(f.coordinator, cfg)
 	if err != nil {
 		return nil, err
 	}
-	tok, err := ResolveToken(c.token, cfg)
+	tok, err := ResolveToken(f.token, cfg)
 	if err != nil {
 		return nil, err
 	}
 	return NewCoordinatorClient(baseURL, tok), nil
 }
 
-type stringList []string
-
-func (s *stringList) String() string { return strings.Join(*s, ",") }
-func (s *stringList) Set(v string) error {
-	for part := range strings.SplitSeq(v, ",") {
-		if p := strings.TrimSpace(part); p != "" {
-			*s = append(*s, p)
-		}
+// Execute runs the stoker CLI with Charm fang styling and returns the process exit code.
+func Execute(ctx context.Context) int {
+	err := fang.Execute(ctx, NewRootCmd(),
+		fang.WithVersion(Version),
+		fang.WithColorSchemeFunc(fang.AnsiColorScheme),
+		fang.WithErrorHandler(func(w io.Writer, styles fang.Styles, err error) {
+			if errors.Is(err, errSilentExit) || (ctx.Err() != nil && errors.Is(err, context.Canceled)) {
+				return
+			}
+			fang.DefaultErrorHandler(w, styles, err)
+		}),
+	)
+	if err == nil {
+		return 0
 	}
-	return nil
+	if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+		return 130
+	}
+	return 1
 }
 
-func cmdDeploy(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	fs, common := newFlagSet("deploy", stderr)
+// NewRootCmd builds the root Cobra command tree.
+func NewRootCmd() *cobra.Command {
+	root := &cobra.Command{
+		Use:   "stoker",
+		Short: "Warm-store deployment orchestrator for NixOS and nix-darwin fleets",
+		Long: `Stoker orchestrates NixOS and nix-darwin deployments over Tailscale (or bearer-token HTTP) with warm stores, exact derivation diffing, smart builder offloading, and watchdog rollback.
+
+Point the CLI at your coordinator with --coordinator, STOKER_COORDINATOR, or your user config file.`,
+	}
+
+	root.AddGroup(
+		&cobra.Group{ID: "client", Title: "Fleet Commands"},
+		&cobra.Group{ID: "daemon", Title: "Daemon & Config"},
+	)
+
+	root.AddCommand(
+		newDeployCmd(),
+		newDiffCmd(),
+		newStatusCmd(),
+		newRollbackCmd(),
+		newHistoryCmd(),
+		newValidateCmd(),
+		newCoordinatorCmd(),
+		newAgentCmd(),
+		newActivateWorkerCmd(),
+		newWatchdogCmd(),
+	)
+	return root
+}
+
+func newDeployCmd() *cobra.Command {
+	cf := &clientFlags{}
 	var (
-		nodes  stringList
+		nodes  []string
 		rev    string
 		dryRun bool
 		force  bool
 	)
-	fs.Var(&nodes, "node", "target node(s), comma-separated or repeatable")
-	fs.StringVar(&rev, "rev", "", "git branch, tag, or commit SHA (defaults to coordinator default_branch)")
-	fs.BoolVar(&dryRun, "dry-run", false, "evaluate and show changes without building or activating")
-	fs.BoolVar(&force, "force", false, "deploy even if target store path matches current system")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	nodes = append(nodes, fs.Args()...)
+	cmd := &cobra.Command{
+		Use:     "deploy [node...]",
+		GroupID: "client",
+		Short:   "Deploy changed hosts from the configured flake",
+		Example: `  stoker deploy
+  stoker deploy --node web1,web2
+  stoker deploy --rev main --dry-run
+  stoker deploy --force web1`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			client, err := cf.client()
+			if err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			tw := termWriter(out)
+			enc := json.NewEncoder(out)
 
-	client, err := common.client()
-	if err != nil {
-		return err
+			ok, err := client.Deploy(cmd.Context(), protocol.DeployRequest{
+				Rev:    rev,
+				Nodes:  slices.Concat(nodes, args),
+				DryRun: dryRun,
+				Force:  force,
+			}, func(ev protocol.Event) {
+				if cf.asJSON {
+					_ = enc.Encode(ev)
+					return
+				}
+				renderEvent(tw, ev)
+			})
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return errSilentExit
+			}
+			return nil
+		},
 	}
-
-	enc := json.NewEncoder(stdout)
-	ok, err := client.Deploy(ctx, protocol.DeployRequest{
-		Rev:    rev,
-		Nodes:  nodes,
-		DryRun: dryRun,
-		Force:  force,
-	}, func(ev protocol.Event) {
-		if common.asJSON {
-			_ = enc.Encode(ev)
-			return
-		}
-		printEvent(stdout, ev)
-	})
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return errSilentExit
-	}
-	return nil
+	cf.bind(cmd)
+	f := cmd.Flags()
+	f.StringSliceVar(&nodes, "node", nil, "target node(s), comma-separated or repeatable")
+	f.StringVar(&rev, "rev", "", "git branch, tag, or commit SHA (defaults to coordinator default_branch)")
+	f.BoolVar(&dryRun, "dry-run", false, "evaluate and show changes without building or activating")
+	f.BoolVar(&force, "force", false, "deploy even if target store path matches current system")
+	return cmd
 }
 
-func printEvent(w io.Writer, ev protocol.Event) {
-	prefix := "[coordinator]"
-	if ev.Node != "" {
-		prefix = fmt.Sprintf("[%s]", ev.Node)
-	}
-	ts := ev.Timestamp.Local().Format("15:04:05")
-	dur := ""
-	if ev.DurationMS > 0 {
-		dur = fmt.Sprintf(" (%.1fs)", float64(ev.DurationMS)/1000.0)
-	}
-	if ev.Error != "" {
-		fmt.Fprintf(w, "%s %-14s %-8s ERROR: %s%s\n", ts, prefix, ev.Phase, ev.Error, dur)
-		return
-	}
-	msg := ev.Msg
-	if ev.Status != "" && ev.Status != "ok" && msg == "" {
-		msg = ev.Status
-	} else if ev.Status != "" && ev.Status != "ok" {
-		msg = fmt.Sprintf("%s: %s", ev.Status, msg)
-	}
-	fmt.Fprintf(w, "%s %-14s %-8s %s%s\n", ts, prefix, ev.Phase, msg, dur)
-}
-
-func cmdDiff(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	fs, common := newFlagSet("diff", stderr)
+func newDiffCmd() *cobra.Command {
+	cf := &clientFlags{}
 	var (
-		nodes stringList
+		nodes []string
 		rev   string
 	)
-	fs.Var(&nodes, "node", "target node(s), comma-separated or repeatable")
-	fs.StringVar(&rev, "rev", "", "git branch, tag, or commit SHA")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	nodes = append(nodes, fs.Args()...)
-
-	client, err := common.client()
-	if err != nil {
-		return err
-	}
-	resp, err := client.Diff(ctx, protocol.DiffRequest{Rev: rev, Nodes: nodes})
-	if err != nil {
-		return err
-	}
-	if common.asJSON {
-		return writePrettyJSON(stdout, resp)
-	}
-
-	fmt.Fprintf(stdout, "Revision: %s\n\n", resp.Rev)
-	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "NODE\tPLATFORM\tSTATUS\tDETAILS")
-	for _, n := range resp.Nodes {
-		status := "unchanged"
-		details := filepath.Base(n.TargetPath)
-		switch {
-		case n.Error != "":
-			status = "error"
-			details = n.Error
-		case n.Changed:
-			status = "changed"
-			if n.Diff != nil && n.Diff.Summary != "" {
-				details = n.Diff.Summary
+	cmd := &cobra.Command{
+		Use:     "diff [node...]",
+		GroupID: "client",
+		Short:   "Evaluate a revision and show which hosts would change",
+		Example: `  stoker diff
+  stoker diff --rev HEAD --node web1`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			client, err := cf.client()
+			if err != nil {
+				return err
 			}
-		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", n.Node, n.Platform, status, details)
+			resp, err := client.Diff(cmd.Context(), protocol.DiffRequest{
+				Rev:   rev,
+				Nodes: slices.Concat(nodes, args),
+			})
+			if err != nil {
+				return err
+			}
+			if cf.asJSON {
+				return writePrettyJSON(cmd.OutOrStdout(), resp)
+			}
+			renderDiff(termWriter(cmd.OutOrStdout()), resp)
+			return nil
+		},
 	}
-	return tw.Flush()
+	cf.bind(cmd)
+	f := cmd.Flags()
+	f.StringSliceVar(&nodes, "node", nil, "target node(s), comma-separated or repeatable")
+	f.StringVar(&rev, "rev", "", "git branch, tag, or commit SHA")
+	return cmd
 }
 
-func cmdStatus(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	fs, common := newFlagSet("status", stderr)
-	if err := fs.Parse(args); err != nil {
-		return err
+func newStatusCmd() *cobra.Command {
+	cf := &clientFlags{}
+	cmd := &cobra.Command{
+		Use:     "status",
+		GroupID: "client",
+		Short:   "Show health, revision, and active state for every managed host",
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			client, err := cf.client()
+			if err != nil {
+				return err
+			}
+			resp, err := client.Status(cmd.Context())
+			if err != nil {
+				return err
+			}
+			if cf.asJSON {
+				return writePrettyJSON(cmd.OutOrStdout(), resp)
+			}
+			renderStatus(termWriter(cmd.OutOrStdout()), resp)
+			return nil
+		},
 	}
-
-	client, err := common.client()
-	if err != nil {
-		return err
-	}
-	resp, err := client.Status(ctx)
-	if err != nil {
-		return err
-	}
-	if common.asJSON {
-		return writePrettyJSON(stdout, resp)
-	}
-
-	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "NODE\tSYSTEM\tROLE\tHEALTH\tREV\tLAST DEPLOY\tSYSTEM PATH")
-	for _, n := range resp.Nodes {
-		health := "ok"
-		if !n.Reachable {
-			health = "unreachable"
-		} else if n.Pending != nil {
-			health = string(n.Pending.Status)
-		}
-		rev := n.LastRev
-		if len(rev) > 10 {
-			rev = rev[:10]
-		}
-		if rev == "" {
-			rev = "-"
-		}
-		lastDeploy := "-"
-		if n.LastDeployAt != nil {
-			lastDeploy = n.LastDeployAt.Local().Format("2006-01-02 15:04")
-		}
-		sysPath := "-"
-		if n.CurrentSystem != "" {
-			sysPath = filepath.Base(n.CurrentSystem)
-		} else if n.Error != "" {
-			sysPath = n.Error
-		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", n.Node, n.System, n.Role, health, rev, lastDeploy, sysPath)
-	}
-	return tw.Flush()
+	cf.bind(cmd)
+	return cmd
 }
 
-func cmdRollback(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	fs, common := newFlagSet("rollback", stderr)
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	nodes := fs.Args()
-	if len(nodes) == 0 {
-		return errors.New("rollback requires at least one node name")
-	}
-
-	client, err := common.client()
-	if err != nil {
-		return err
-	}
-	resp, err := client.Rollback(ctx, nodes)
-	if err != nil {
-		return err
-	}
-
-	anyErr := false
-	for _, r := range resp.Results {
-		if r.Error != "" {
-			anyErr = true
-		}
-	}
-	if common.asJSON {
-		if err := writePrettyJSON(stdout, resp); err != nil {
-			return err
-		}
-	} else {
-		for _, r := range resp.Results {
-			if r.Error != "" {
-				fmt.Fprintf(stdout, "%-16s FAILED: %s\n", r.Node, r.Error)
+func newRollbackCmd() *cobra.Command {
+	cf := &clientFlags{}
+	cmd := &cobra.Command{
+		Use:     "rollback <node...>",
+		GroupID: "client",
+		Short:   "Roll back one or more hosts to their previous generation",
+		Args:    cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			client, err := cf.client()
+			if err != nil {
+				return err
+			}
+			resp, err := client.Rollback(cmd.Context(), args)
+			if err != nil {
+				return err
+			}
+			anyErr := false
+			for _, r := range resp.Results {
+				if r.Error != "" {
+					anyErr = true
+				}
+			}
+			if cf.asJSON {
+				if err := writePrettyJSON(cmd.OutOrStdout(), resp); err != nil {
+					return err
+				}
 			} else {
-				fmt.Fprintf(stdout, "%-16s %s -> %s\n", r.Node, r.Status, filepath.Base(r.PreviousPath))
+				renderRollback(termWriter(cmd.OutOrStdout()), resp)
 			}
-		}
+			if anyErr {
+				return errSilentExit
+			}
+			return nil
+		},
 	}
-	if anyErr {
-		return errSilentExit
-	}
-	return nil
+	cf.bind(cmd)
+	return cmd
 }
 
-func cmdHistory(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	fs, common := newFlagSet("history", stderr)
+func newHistoryCmd() *cobra.Command {
+	cf := &clientFlags{}
 	var (
 		node  string
 		limit int
 	)
-	fs.StringVar(&node, "node", "", "filter history by node name")
-	fs.IntVar(&limit, "limit", 20, "maximum entries to show")
-	if err := fs.Parse(args); err != nil {
-		return err
+	cmd := &cobra.Command{
+		Use:     "history",
+		GroupID: "client",
+		Short:   "Show recent fleet deployment history",
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			client, err := cf.client()
+			if err != nil {
+				return err
+			}
+			entries, err := client.History(cmd.Context(), node, limit)
+			if err != nil {
+				return err
+			}
+			if cf.asJSON {
+				return writePrettyJSON(cmd.OutOrStdout(), entries)
+			}
+			renderHistory(termWriter(cmd.OutOrStdout()), entries)
+			return nil
+		},
 	}
-
-	client, err := common.client()
-	if err != nil {
-		return err
-	}
-	entries, err := client.History(ctx, node, limit)
-	if err != nil {
-		return err
-	}
-	if common.asJSON {
-		return writePrettyJSON(stdout, entries)
-	}
-
-	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "TIME\tNODE\tREV\tSTATUS\tDURATION\tSUMMARY")
-	for _, e := range entries {
-		rev := e.Rev
-		if len(rev) > 10 {
-			rev = rev[:10]
-		}
-		summary := e.Error
-		if summary == "" && e.Diff != nil {
-			summary = e.Diff.Summary
-		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%.1fs\t%s\n",
-			e.Timestamp.Local().Format("2006-01-02 15:04:05"),
-			e.Node,
-			rev,
-			e.Status,
-			float64(e.DurationMS)/1000.0,
-			summary,
-		)
-	}
-	return tw.Flush()
+	cf.bind(cmd)
+	f := cmd.Flags()
+	f.StringVar(&node, "node", "", "filter history by node name")
+	f.IntVar(&limit, "limit", 20, "maximum entries to show")
+	return cmd
 }
 
-func cmdCoordinator(ctx context.Context, args []string, stderr io.Writer) error {
-	fs := flag.NewFlagSet("coordinator", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	cfgPath := fs.String("config", "/etc/stoker/coordinator.toml", "path to coordinator config")
-	if err := fs.Parse(args); err != nil {
-		return err
+func newValidateCmd() *cobra.Command {
+	var (
+		coordPath string
+		agentPath string
+	)
+	cmd := &cobra.Command{
+		Use:     "validate",
+		GroupID: "daemon",
+		Short:   "Validate a coordinator or agent TOML configuration file",
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if coordPath == "" && agentPath == "" {
+				return errors.New("pass --coordinator-config and/or --agent-config")
+			}
+			tw := termWriter(cmd.OutOrStdout())
+			if coordPath != "" {
+				cfg, err := config.LoadCoordinatorConfig(coordPath)
+				if err != nil {
+					return err
+				}
+				renderValidLine(tw, fmt.Sprintf("coordinator config %s (%d inline nodes, auth=%s)", coordPath, len(cfg.Nodes), cfg.Auth.Mode))
+			}
+			if agentPath != "" {
+				cfg, err := config.LoadAgentConfig(agentPath)
+				if err != nil {
+					return err
+				}
+				renderValidLine(tw, fmt.Sprintf("agent config %s (platform=%s, system=%s, auth=%s)", agentPath, cfg.Platform, cfg.System, cfg.Auth.Mode))
+			}
+			return nil
+		},
 	}
-
-	cfg, err := config.LoadCoordinatorConfig(*cfgPath)
-	if err != nil {
-		return err
-	}
-	srv, err := coordinator.NewServer(cfg, coordinator.ServerOptions{})
-	if err != nil {
-		return err
-	}
-	return serveHTTP(ctx, "coordinator", cfg.ListenAddr, cfg.ListenPort, srv.Handler(), stderr)
+	cmd.Flags().StringVar(&coordPath, "coordinator-config", "", "path to coordinator.toml")
+	cmd.Flags().StringVar(&agentPath, "agent-config", "", "path to agent.toml")
+	return cmd
 }
 
-func cmdAgent(ctx context.Context, args []string, stderr io.Writer) error {
-	fs := flag.NewFlagSet("agent", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	cfgPath := fs.String("config", "/etc/stoker/agent.toml", "path to agent config")
-	if err := fs.Parse(args); err != nil {
-		return err
+func newCoordinatorCmd() *cobra.Command {
+	var cfgPath string
+	cmd := &cobra.Command{
+		Use:     "coordinator",
+		GroupID: "daemon",
+		Short:   "Run the stoker coordinator daemon",
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := config.LoadCoordinatorConfig(cfgPath)
+			if err != nil {
+				return err
+			}
+			srv, err := coordinator.NewServer(cfg, coordinator.ServerOptions{})
+			if err != nil {
+				return err
+			}
+			return serveHTTP(cmd.Context(), "coordinator", cfg.ListenAddr, cfg.ListenPort, srv.Handler(), cmd.ErrOrStderr())
+		},
 	}
-
-	cfg, err := config.LoadAgentConfig(*cfgPath)
-	if err != nil {
-		return err
-	}
-	srv, err := agent.NewServer(cfg, agent.ServerOptions{})
-	if err != nil {
-		return err
-	}
-	return serveHTTP(ctx, "agent", cfg.ListenAddr, cfg.ListenPort, srv.Handler(), stderr)
+	cmd.Flags().StringVar(&cfgPath, "config", "/etc/stoker/coordinator.toml", "path to coordinator config")
+	return cmd
 }
 
-func cmdActivateWorker(ctx context.Context, args []string, stderr io.Writer) error {
-	fs := flag.NewFlagSet("activate-worker", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	stateDir := fs.String("state-dir", "/run/stoker", "ephemeral state directory")
-	persistDir := fs.String("persist-dir", "/var/lib/stoker", "persistent state directory")
-	platName := fs.String("platform", "nixos", "platform (nixos or darwin)")
-	timeoutStr := fs.String("activation-timeout", "240s", "activation timeout")
-	selfBin := fs.String("self-bin", "", "path to stoker binary")
-	if err := fs.Parse(args); err != nil {
-		return err
+func newAgentCmd() *cobra.Command {
+	var cfgPath string
+	cmd := &cobra.Command{
+		Use:     "agent",
+		GroupID: "daemon",
+		Short:   "Run the stoker host agent daemon",
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := config.LoadAgentConfig(cfgPath)
+			if err != nil {
+				return err
+			}
+			srv, err := agent.NewServer(cfg, agent.ServerOptions{})
+			if err != nil {
+				return err
+			}
+			return serveHTTP(cmd.Context(), "agent", cfg.ListenAddr, cfg.ListenPort, srv.Handler(), cmd.ErrOrStderr())
+		},
 	}
-	timeout, err := time.ParseDuration(*timeoutStr)
-	if err != nil {
-		return fmt.Errorf("invalid activation-timeout: %w", err)
-	}
-	bin := *selfBin
-	if bin == "" {
-		bin, err = os.Executable()
-		if err != nil {
-			return err
-		}
-	}
-	plat, err := agent.NewPlatform(*platName)
-	if err != nil {
-		return err
-	}
-	state := agent.NewStateStore(*stateDir, *persistDir)
-	return agent.RunActivate(ctx, state, plat, nix.NewCLIRunner(), bin, timeout, stderr)
+	cmd.Flags().StringVar(&cfgPath, "config", "/etc/stoker/agent.toml", "path to agent config")
+	return cmd
 }
 
-func cmdWatchdog(ctx context.Context, args []string, stderr io.Writer) error {
-	fs := flag.NewFlagSet("watchdog", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	stateDir := fs.String("state-dir", "/run/stoker", "ephemeral state directory")
-	persistDir := fs.String("persist-dir", "/var/lib/stoker", "persistent state directory")
-	platName := fs.String("platform", "nixos", "platform (nixos or darwin)")
-	deployID := fs.String("deploy-id", "", "deploy ID to watch")
-	if err := fs.Parse(args); err != nil {
-		return err
+func newActivateWorkerCmd() *cobra.Command {
+	var (
+		stateDir   string
+		persistDir string
+		platName   string
+		timeout    time.Duration
+		selfBin    string
+	)
+	cmd := &cobra.Command{
+		Use:    "activate-worker",
+		Short:  "Internal detached activation worker",
+		Hidden: true,
+		Args:   cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			bin := selfBin
+			if bin == "" {
+				var err error
+				bin, err = os.Executable()
+				if err != nil {
+					return err
+				}
+			}
+			plat, err := agent.NewPlatform(platName)
+			if err != nil {
+				return err
+			}
+			state := agent.NewStateStore(stateDir, persistDir)
+			return agent.RunActivate(cmd.Context(), state, plat, nix.NewCLIRunner(), bin, timeout, cmd.ErrOrStderr())
+		},
 	}
-	if *deployID == "" {
-		return errors.New("--deploy-id is required")
+	f := cmd.Flags()
+	f.StringVar(&stateDir, "state-dir", "/run/stoker", "ephemeral state directory")
+	f.StringVar(&persistDir, "persist-dir", "/var/lib/stoker", "persistent state directory")
+	f.StringVar(&platName, "platform", "nixos", "platform (nixos or darwin)")
+	f.DurationVar(&timeout, "activation-timeout", 240*time.Second, "activation timeout")
+	f.StringVar(&selfBin, "self-bin", "", "path to stoker binary")
+	return cmd
+}
+
+func newWatchdogCmd() *cobra.Command {
+	var (
+		stateDir   string
+		persistDir string
+		platName   string
+		deployID   string
+	)
+	cmd := &cobra.Command{
+		Use:    "watchdog",
+		Short:  "Internal dead-man's switch rollback watchdog",
+		Hidden: true,
+		Args:   cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if deployID == "" {
+				return errors.New("--deploy-id is required")
+			}
+			plat, err := agent.NewPlatform(platName)
+			if err != nil {
+				return err
+			}
+			state := agent.NewStateStore(stateDir, persistDir)
+			return agent.RunWatchdog(cmd.Context(), state, plat, deployID, 500*time.Millisecond, cmd.ErrOrStderr())
+		},
 	}
-	plat, err := agent.NewPlatform(*platName)
-	if err != nil {
-		return err
-	}
-	state := agent.NewStateStore(*stateDir, *persistDir)
-	return agent.RunWatchdog(ctx, state, plat, *deployID, 500*time.Millisecond, stderr)
+	f := cmd.Flags()
+	f.StringVar(&stateDir, "state-dir", "/run/stoker", "ephemeral state directory")
+	f.StringVar(&persistDir, "persist-dir", "/var/lib/stoker", "persistent state directory")
+	f.StringVar(&platName, "platform", "nixos", "platform (nixos or darwin)")
+	f.StringVar(&deployID, "deploy-id", "", "deploy ID to watch")
+	return cmd
 }
 
 func serveHTTP(ctx context.Context, role, listenAddr string, port int, handler http.Handler, logOut io.Writer) error {

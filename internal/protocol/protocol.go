@@ -47,6 +47,14 @@ const (
 	ActivationFailed          ActivationStatus = "failed"
 )
 
+// IsActive reports whether an activation holds the host deploy lock.
+func (s ActivationStatus) IsActive() bool {
+	return s == ActivationActivating ||
+		s == ActivationAwaitingConfirm ||
+		s == ActivationConfirming ||
+		s == ActivationRollingBack
+}
+
 // EventPhase identifies the stage of a streamed deploy event.
 type EventPhase string
 

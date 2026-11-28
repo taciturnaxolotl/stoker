@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -51,8 +52,7 @@ type LastResult struct {
 	Diff         *protocol.ClosureDiff     `json:"diff,omitempty"`
 }
 
-// StateStore manages atomic JSON files under stateDir (/run/stoker) and
-// persistDir (/var/lib/stoker), synchronized across processes via flock.
+// StateStore manages atomic JSON files synchronized across processes via flock.
 type StateStore struct {
 	stateDir   string
 	persistDir string
@@ -80,8 +80,7 @@ func (s *StateStore) LogPath(deployID string) string {
 	return filepath.Join(s.stateDir, fmt.Sprintf("activate-%s.log", deployID))
 }
 
-// WithLock acquires a blocking cross-process exclusive flock around fn so
-// stoker-agent, activate-worker, and watchdog never race on state files.
+// WithLock acquires a blocking cross-process exclusive flock around fn.
 func (s *StateStore) WithLock(fn func() error) error {
 	if err := os.MkdirAll(s.stateDir, 0o755); err != nil {
 		return err
@@ -96,6 +95,29 @@ func (s *StateStore) WithLock(fn func() error) error {
 	}
 	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
 	return fn()
+}
+
+// UpdatePending atomically reads pending.json for deployID, applies fn, and writes back if fn returns true.
+func (s *StateStore) UpdatePending(deployID string, fn func(*protocol.PendingState) (bool, error)) (*protocol.PendingState, error) {
+	var out *protocol.PendingState
+	err := s.WithLock(func() error {
+		cur, err := s.ReadPending()
+		if err != nil || cur == nil || cur.DeployID != deployID {
+			return err
+		}
+		save, err := fn(cur)
+		if err != nil {
+			return err
+		}
+		if save {
+			if err := s.WritePending(cur); err != nil {
+				return err
+			}
+		}
+		out = cur
+		return nil
+	})
+	return out, err
 }
 
 func (s *StateStore) ReadPending() (*protocol.PendingState, error) {
@@ -179,31 +201,12 @@ func readJSONFile[T any](path string) (*T, error) {
 }
 
 func writeJSONAtomic(path string, v any) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
 	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
-	if err != nil {
+	return protocol.WriteFileAtomic(path, func(w io.Writer) error {
+		_, err := w.Write(data)
 		return err
-	}
-	tmpPath := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	return os.Rename(tmpPath, path)
+	})
 }

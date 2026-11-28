@@ -1,11 +1,8 @@
 package coordinator
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -24,15 +21,16 @@ type AgentClient struct {
 
 func NewAgentClient(httpClient *http.Client) *AgentClient {
 	if httpClient == nil {
+		// Rely on per-call context deadlines (not ResponseHeaderTimeout) so
+		// synchronous /confirm and /rollback calls >30s are never aborted early.
 		httpClient = &http.Client{
 			Transport: &http.Transport{
 				DialContext: (&net.Dialer{
 					Timeout:   10 * time.Second,
 					KeepAlive: 30 * time.Second,
 				}).DialContext,
-				TLSHandshakeTimeout:   10 * time.Second,
-				ResponseHeaderTimeout: 30 * time.Second,
-				IdleConnTimeout:       90 * time.Second,
+				TLSHandshakeTimeout: 10 * time.Second,
+				IdleConnTimeout:     90 * time.Second,
 			},
 		}
 	}
@@ -73,27 +71,11 @@ func (c *AgentClient) Build(ctx context.Context, node config.NodeConfig, req pro
 		defer cancel()
 	}
 
-	body, err := json.Marshal(req)
+	resp, err := protocol.DoHTTP(ctx, c.http, "agent "+node.Name, http.MethodPost, node.BaseURL()+"/build", node.AgentToken, req)
 	if err != nil {
 		return "", 0, err
-	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, node.BaseURL()+"/build", bytes.NewReader(body))
-	if err != nil {
-		return "", 0, err
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	applyAuth(httpReq, node.AgentToken)
-
-	resp, err := c.http.Do(httpReq)
-	if err != nil {
-		return "", 0, fmt.Errorf("agent %s POST /build: %w", node.Name, err)
 	}
 	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return "", 0, fmt.Errorf("agent %s POST /build: status %d: %s", node.Name, resp.StatusCode, string(bytes.TrimSpace(msg)))
-	}
 
 	var buildErr error
 	err = protocol.ReadNDJSON(resp.Body, func(ev protocol.BuildEvent) error {
@@ -125,43 +107,5 @@ func (c *AgentClient) Build(ctx context.Context, node config.NodeConfig, req pro
 func doAgentJSON[T any](ctx context.Context, c *AgentClient, timeout time.Duration, method string, node config.NodeConfig, path string, reqBody any) (*T, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-
-	var bodyReader io.Reader
-	if reqBody != nil {
-		b, err := json.Marshal(reqBody)
-		if err != nil {
-			return nil, err
-		}
-		bodyReader = bytes.NewReader(b)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, node.BaseURL()+path, bodyReader)
-	if err != nil {
-		return nil, err
-	}
-	if reqBody != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	applyAuth(req, node.AgentToken)
-
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("agent %s %s %s: %w", node.Name, method, path, err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("agent %s %s %s: status %d: %s", node.Name, method, path, resp.StatusCode, string(bytes.TrimSpace(msg)))
-	}
-	var out T
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, fmt.Errorf("decode response from %s %s: %w", node.Name, path, err)
-	}
-	return &out, nil
-}
-
-func applyAuth(req *http.Request, token string) {
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
+	return protocol.DoHTTPJSON[T](ctx, c.http, "agent "+node.Name, method, node.BaseURL()+path, node.AgentToken, reqBody)
 }

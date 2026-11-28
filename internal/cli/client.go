@@ -1,12 +1,9 @@
 package cli
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -18,6 +15,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 
+	"tangled.org/dunkirk.sh/stoker/internal/config"
 	"tangled.org/dunkirk.sh/stoker/internal/protocol"
 )
 
@@ -44,13 +42,6 @@ func LoadClientConfig() (ClientConfig, error) {
 			return ClientConfig{}, nil
 		}
 		return ClientConfig{}, fmt.Errorf("read client config %s: %w", path, err)
-	}
-	if cfg.Token == "" && cfg.TokenFile != "" {
-		b, err := os.ReadFile(cfg.TokenFile)
-		if err != nil {
-			return ClientConfig{}, fmt.Errorf("read client token_file %s: %w", cfg.TokenFile, err)
-		}
-		cfg.Token = strings.TrimSpace(string(b))
 	}
 	return cfg, nil
 }
@@ -82,22 +73,15 @@ func ResolveCoordinatorURL(flagVal string, cfg ClientConfig) (string, error) {
 	return u.String(), nil
 }
 
-// ResolveToken resolves an optional bearer token from flag -> env -> token file env -> user config.
+// ResolveToken resolves an optional bearer token from flag -> env -> env file -> config.
 func ResolveToken(flagVal string, cfg ClientConfig) (string, error) {
 	if t := strings.TrimSpace(flagVal); t != "" {
 		return t, nil
 	}
-	if t := strings.TrimSpace(os.Getenv("STOKER_TOKEN")); t != "" {
-		return t, nil
+	if t, err := config.ResolveToken("STOKER_TOKEN_FILE", os.Getenv("STOKER_TOKEN"), os.Getenv("STOKER_TOKEN_FILE")); err != nil || t != "" {
+		return t, err
 	}
-	if path := strings.TrimSpace(os.Getenv("STOKER_TOKEN_FILE")); path != "" {
-		b, err := os.ReadFile(path)
-		if err != nil {
-			return "", fmt.Errorf("read STOKER_TOKEN_FILE %q: %w", path, err)
-		}
-		return strings.TrimSpace(string(b)), nil
-	}
-	return cfg.Token, nil
+	return config.ResolveToken("client token_file", cfg.Token, cfg.TokenFile)
 }
 
 func firstNonEmpty(vals ...string) string {
@@ -133,11 +117,7 @@ func withDefaultTimeout(ctx context.Context, d time.Duration) (context.Context, 
 func (c *CoordinatorClient) Status(ctx context.Context) (*protocol.FleetStatusResponse, error) {
 	ctx, cancel := withDefaultTimeout(ctx, 20*time.Second)
 	defer cancel()
-	var resp protocol.FleetStatusResponse
-	if err := c.doJSON(ctx, http.MethodGet, "/status", nil, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return protocol.DoHTTPJSON[protocol.FleetStatusResponse](ctx, c.http, "coordinator", http.MethodGet, c.baseURL+"/status", c.token, nil)
 }
 
 func (c *CoordinatorClient) History(ctx context.Context, node string, limit int) ([]protocol.HistoryEntry, error) {
@@ -154,35 +134,27 @@ func (c *CoordinatorClient) History(ctx context.Context, node string, limit int)
 	if encoded := q.Encode(); encoded != "" {
 		path += "?" + encoded
 	}
-	var entries []protocol.HistoryEntry
-	if err := c.doJSON(ctx, http.MethodGet, path, nil, &entries); err != nil {
+	entries, err := protocol.DoHTTPJSON[[]protocol.HistoryEntry](ctx, c.http, "coordinator", http.MethodGet, c.baseURL+path, c.token, nil)
+	if err != nil {
 		return nil, err
 	}
-	return entries, nil
+	return *entries, nil
 }
 
 func (c *CoordinatorClient) Diff(ctx context.Context, req protocol.DiffRequest) (*protocol.DiffResponse, error) {
 	ctx, cancel := withDefaultTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	var resp protocol.DiffResponse
-	if err := c.doJSON(ctx, http.MethodPost, "/diff", req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return protocol.DoHTTPJSON[protocol.DiffResponse](ctx, c.http, "coordinator", http.MethodPost, c.baseURL+"/diff", c.token, req)
 }
 
 func (c *CoordinatorClient) Rollback(ctx context.Context, nodes []string) (*protocol.RollbackResponse, error) {
 	ctx, cancel := withDefaultTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	var resp protocol.RollbackResponse
-	if err := c.doJSON(ctx, http.MethodPost, "/rollback", protocol.RollbackRequest{Nodes: nodes}, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return protocol.DoHTTPJSON[protocol.RollbackResponse](ctx, c.http, "coordinator", http.MethodPost, c.baseURL+"/rollback", c.token, protocol.RollbackRequest{Nodes: nodes})
 }
 
 func (c *CoordinatorClient) Deploy(ctx context.Context, req protocol.DeployRequest, onEvent func(protocol.Event)) (bool, error) {
-	resp, err := c.do(ctx, http.MethodPost, "/deploy", req)
+	resp, err := protocol.DoHTTP(ctx, c.http, "coordinator", http.MethodPost, c.baseURL+"/deploy", c.token, req)
 	if err != nil {
 		return false, err
 	}
@@ -206,47 +178,4 @@ func (c *CoordinatorClient) Deploy(ctx context.Context, req protocol.DeployReque
 		return false, errors.New("deploy stream ended without completion event")
 	}
 	return ok, nil
-}
-
-func (c *CoordinatorClient) do(ctx context.Context, method, path string, reqBody any) (*http.Response, error) {
-	var bodyReader io.Reader
-	if reqBody != nil {
-		b, err := json.Marshal(reqBody)
-		if err != nil {
-			return nil, err
-		}
-		bodyReader = bytes.NewReader(b)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bodyReader)
-	if err != nil {
-		return nil, err
-	}
-	if reqBody != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
-	}
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-		return nil, fmt.Errorf("coordinator %s %s: status %d: %s", method, path, resp.StatusCode, string(bytes.TrimSpace(msg)))
-	}
-	return resp, nil
-}
-
-func (c *CoordinatorClient) doJSON(ctx context.Context, method, path string, reqBody any, out any) error {
-	resp, err := c.do(ctx, method, path, reqBody)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if out == nil {
-		return nil
-	}
-	return json.NewDecoder(resp.Body).Decode(out)
 }

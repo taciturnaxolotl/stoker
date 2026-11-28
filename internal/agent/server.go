@@ -2,11 +2,9 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
-	"sync"
 	"time"
 
 	"tangled.org/dunkirk.sh/stoker/internal/auth"
@@ -23,9 +21,9 @@ type Server struct {
 	state     *StateStore
 	plat      Platform
 	nixRunner nix.Runner
+	repo      *gitrepo.Repo
 	startedAt time.Time
 	selfBin   string
-	repoMu    sync.Mutex // serializes git fetches against cfg.RepoDir
 }
 
 type ServerOptions struct {
@@ -75,6 +73,7 @@ func NewServer(cfg *config.AgentConfig, opts ServerOptions) (*Server, error) {
 		state:     state,
 		plat:      plat,
 		nixRunner: nixRunner,
+		repo:      gitrepo.New("", cfg.RepoDir, "", []string{"*"}),
 		startedAt: time.Now(),
 		selfBin:   selfBin,
 	}, nil
@@ -82,7 +81,9 @@ func NewServer(cfg *config.AgentConfig, opts ServerOptions) (*Server, error) {
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.Handle("GET /health", http.HandlerFunc(s.handleHealth))
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
+		protocol.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
 	mux.Handle("GET /status", s.authz.WrapFunc(auth.AccessRead, s.handleStatus))
 	mux.Handle("POST /build", s.authz.WrapFunc(auth.AccessWrite, s.handleBuild))
 	mux.Handle("POST /activate", s.authz.WrapFunc(auth.AccessWrite, s.handleActivate))
@@ -93,38 +94,43 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
-func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
-}
-
 func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	hostname, _ := os.Hostname()
-	current, _ := s.plat.CurrentSystem()
-	pending, _ := s.state.ReadPending()
+	current, err := s.plat.CurrentSystem()
+	if err != nil {
+		http.Error(w, fmt.Sprintf("resolve current system: %v", err), http.StatusInternalServerError)
+		return
+	}
+	pending, err := s.state.ReadPending()
+	if err != nil {
+		http.Error(w, fmt.Sprintf("read pending state: %v", err), http.StatusInternalServerError)
+		return
+	}
 	last, _ := s.state.ReadLastResult()
 
+	locked := pending != nil && pending.Status.IsActive()
 	resp := protocol.AgentStatusResponse{
 		Hostname:      hostname,
 		System:        s.cfg.System,
 		Platform:      s.cfg.Platform,
 		CurrentSystem: current,
 		Pending:       pending,
-		Locked:        pending != nil && isActiveStatus(pending.Status),
+		Locked:        locked,
 		UptimeSeconds: int64(time.Since(s.startedAt).Seconds()),
 	}
-	if pending != nil && isActiveStatus(pending.Status) {
+	if locked {
 		resp.ActiveDeploy = pending.DeployID
 	}
 	if last != nil && last.Status == protocol.ActivationConfirmed {
 		resp.LastDrv = last.DrvPath
 		resp.LastRev = last.Rev
 	}
-	writeJSON(w, http.StatusOK, resp)
+	protocol.WriteJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleBuild(w http.ResponseWriter, r *http.Request) {
 	var req protocol.BuildRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := protocol.DecodeJSON(r, &req, false); err != nil {
 		http.Error(w, fmt.Sprintf("invalid json: %v", err), http.StatusBadRequest)
 		return
 	}
@@ -154,10 +160,7 @@ func (s *Server) handleBuild(w http.ResponseWriter, r *http.Request) {
 	var flakeRef string
 	if req.DrvPath == "" {
 		emit(protocol.BuildEvent{Type: protocol.BuildEventLog, Line: fmt.Sprintf("fetching %s @ %s", req.RepoURL, req.Rev)})
-		s.repoMu.Lock()
-		repo := gitrepo.New(req.RepoURL, s.cfg.RepoDir, "", []string{"*"})
-		_, ref, err := repo.FetchAndResolve(r.Context(), req.Rev)
-		s.repoMu.Unlock()
+		_, ref, err := s.repo.FetchURL(r.Context(), req.RepoURL, req.Rev)
 		if err != nil {
 			emit(protocol.BuildEvent{Type: protocol.BuildEventError, Error: err.Error()})
 			return
@@ -198,7 +201,7 @@ func (s *Server) handleBuild(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleActivate(w http.ResponseWriter, r *http.Request) {
 	var req protocol.ActivateRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := protocol.DecodeJSON(r, &req, false); err != nil {
 		http.Error(w, fmt.Sprintf("invalid json: %v", err), http.StatusBadRequest)
 		return
 	}
@@ -240,7 +243,7 @@ func (s *Server) handleActivate(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return fmt.Errorf("read pending state: %w", err)
 		}
-		if existing != nil && isActiveStatus(existing.Status) {
+		if existing != nil && existing.Status.IsActive() {
 			conflictID = existing.DeployID
 			return nil
 		}
@@ -297,7 +300,7 @@ func (s *Server) handleActivate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if conflictID != "" {
-		writeJSON(w, http.StatusConflict, map[string]string{
+		protocol.WriteJSON(w, http.StatusConflict, map[string]string{
 			"error":         "activation already in progress",
 			"active_deploy": conflictID,
 		})
@@ -308,7 +311,7 @@ func (s *Server) handleActivate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusAccepted, protocol.ActivateResponse{
+	protocol.WriteJSON(w, http.StatusAccepted, protocol.ActivateResponse{
 		DeployID:     req.DeployID,
 		Status:       protocol.ActivationActivating,
 		PreviousPath: prevPath,
@@ -330,7 +333,7 @@ func (s *Server) handleActivationState(w http.ResponseWriter, r *http.Request) {
 	}
 	if pending != nil && pending.DeployID == id {
 		deadline := pending.ConfirmDeadline
-		writeJSON(w, http.StatusOK, protocol.ActivationStateResponse{
+		protocol.WriteJSON(w, http.StatusOK, protocol.ActivationStateResponse{
 			DeployID:        pending.DeployID,
 			Status:          pending.Status,
 			PreviousPath:    pending.PreviousPath,
@@ -349,7 +352,7 @@ func (s *Server) handleActivationState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if last != nil && last.DeployID == id {
-		writeJSON(w, http.StatusOK, protocol.ActivationStateResponse{
+		protocol.WriteJSON(w, http.StatusOK, protocol.ActivationStateResponse{
 			DeployID:     last.DeployID,
 			Status:       last.Status,
 			PreviousPath: last.PreviousPath,
@@ -389,8 +392,6 @@ func (s *Server) handleConfirm(w http.ResponseWriter, r *http.Request) {
 			conflictErr = err
 			return nil
 		}
-		// Atomically claim confirmation so the watchdog immediately disarms and
-		// cannot race into rollback while FinalizeBoot runs.
 		pending.Status = protocol.ActivationConfirming
 		if err := s.state.WritePending(pending); err != nil {
 			return fmt.Errorf("write confirming state: %w", err)
@@ -403,7 +404,7 @@ func (s *Server) handleConfirm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if alreadyConfirmed {
-		writeJSON(w, http.StatusOK, protocol.ConfirmResponse{DeployID: id, Status: protocol.ActivationConfirmed})
+		protocol.WriteJSON(w, http.StatusOK, protocol.ConfirmResponse{DeployID: id, Status: protocol.ActivationConfirmed})
 		return
 	}
 	if conflictErr != nil {
@@ -413,8 +414,7 @@ func (s *Server) handleConfirm(w http.ResponseWriter, r *http.Request) {
 
 	s.plat.StopDetached(claimed.WatchdogUnit, claimed.WatchdogPID)
 
-	// Detach from HTTP request cancellation so a client disconnect cannot
-	// SIGKILL switch-to-configuration boot mid-execution.
+	// Detach from HTTP cancellation so a client disconnect never SIGKILLs boot finalization.
 	bootCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), s.cfg.ActivationTimeout.Duration)
 	defer cancel()
 
@@ -435,7 +435,7 @@ func (s *Server) handleConfirm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, protocol.ConfirmResponse{
+	protocol.WriteJSON(w, http.StatusOK, protocol.ConfirmResponse{
 		DeployID: id,
 		Status:   protocol.ActivationConfirmed,
 	})
@@ -443,9 +443,9 @@ func (s *Server) handleConfirm(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 	var (
-		previousPath string
-		claimed      *protocol.PendingState
-		conflictMsg  string
+		targetPath  string
+		claimed     *protocol.PendingState
+		conflictMsg string
 	)
 	err := s.state.WithLock(func() error {
 		pending, err := s.state.ReadPending()
@@ -462,12 +462,32 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 			claimed = pending
-			previousPath = pending.PreviousPath
+			targetPath = pending.PreviousPath
 			return nil
 		}
-		if last, _ := s.state.ReadLastResult(); last != nil {
-			previousPath = last.PreviousPath
+
+		last, _ := s.state.ReadLastResult()
+		if last == nil || last.PreviousPath == "" {
+			return nil
 		}
+		current, err := s.plat.CurrentSystem()
+		if err != nil {
+			return fmt.Errorf("resolve current system: %w", err)
+		}
+		// Write a synthetic pending record so manual rollbacks hold the exact same lock.
+		synthetic := &protocol.PendingState{
+			DeployID:     "manual-rollback",
+			PreviousPath: current,
+			TargetPath:   last.PreviousPath,
+			Platform:     s.cfg.Platform,
+			StartedAt:    time.Now().UTC(),
+			Status:       protocol.ActivationRollingBack,
+		}
+		if err := s.state.WritePending(synthetic); err != nil {
+			return err
+		}
+		claimed = synthetic
+		targetPath = last.PreviousPath
 		return nil
 	})
 	if err != nil {
@@ -478,56 +498,42 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, conflictMsg, http.StatusConflict)
 		return
 	}
-	if previousPath == "" {
+	if targetPath == "" || claimed == nil {
 		http.Error(w, "no previous generation recorded to roll back to", http.StatusConflict)
 		return
 	}
 
-	if claimed != nil {
-		s.plat.StopDetached(claimed.WatchdogUnit, claimed.WatchdogPID)
-		s.plat.StopDetached(claimed.ActivatorUnit, claimed.ActivatorPID)
-	}
+	s.plat.StopDetached(claimed.WatchdogUnit, claimed.WatchdogPID)
+	s.plat.StopDetached(claimed.ActivatorUnit, claimed.ActivatorPID)
 
 	rbCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), s.cfg.ActivationTimeout.Duration)
 	defer cancel()
 
-	if err := s.plat.Rollback(rbCtx, previousPath, nil); err != nil {
+	if err := s.plat.Rollback(rbCtx, targetPath, nil); err != nil {
 		_ = s.state.WithLock(func() error {
-			if claimed != nil {
-				return s.state.FinishPending(claimed, protocol.ActivationFailed, fmt.Sprintf("manual rollback failed: %v", err))
-			}
-			return nil
+			return s.state.FinishPending(claimed, protocol.ActivationFailed, fmt.Sprintf("manual rollback failed: %v", err))
 		})
-		writeJSON(w, http.StatusInternalServerError, protocol.AgentRollbackResponse{
+		protocol.WriteJSON(w, http.StatusInternalServerError, protocol.AgentRollbackResponse{
 			Status:       "failed",
-			PreviousPath: previousPath,
+			PreviousPath: targetPath,
 			Error:        err.Error(),
 		})
 		return
 	}
 
 	_ = s.state.WithLock(func() error {
-		if claimed != nil {
-			return s.state.FinishPending(claimed, protocol.ActivationRolledBack, "manual rollback")
-		}
-		return s.state.WriteLastResult(&LastResult{
-			DeployID:     "manual-rollback",
-			Status:       protocol.ActivationRolledBack,
-			PreviousPath: previousPath,
-			TargetPath:   previousPath,
-			FinishedAt:   time.Now().UTC(),
-		})
+		return s.state.FinishPending(claimed, protocol.ActivationRolledBack, "manual rollback")
 	})
 
-	writeJSON(w, http.StatusOK, protocol.AgentRollbackResponse{
+	protocol.WriteJSON(w, http.StatusOK, protocol.AgentRollbackResponse{
 		Status:       "rolled_back",
-		PreviousPath: previousPath,
+		PreviousPath: targetPath,
 	})
 }
 
 func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 	var req protocol.DiffPathsRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := protocol.DecodeJSON(r, &req, false); err != nil {
 		http.Error(w, fmt.Sprintf("invalid json: %v", err), http.StatusBadRequest)
 		return
 	}
@@ -536,18 +542,5 @@ func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, diff)
-}
-
-func isActiveStatus(st protocol.ActivationStatus) bool {
-	return st == protocol.ActivationActivating ||
-		st == protocol.ActivationAwaitingConfirm ||
-		st == protocol.ActivationConfirming ||
-		st == protocol.ActivationRollingBack
-}
-
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	protocol.WriteJSON(w, http.StatusOK, diff)
 }

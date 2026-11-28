@@ -45,10 +45,10 @@ func (a *AuthConfig) Normalize() error {
 		return fmt.Errorf("unsupported auth.mode %q (expected tailscale, token, or none)", a.Mode)
 	}
 	var err error
-	if a.Token, err = resolveToken("auth.token_file", a.Token, a.TokenFile); err != nil {
+	if a.Token, err = ResolveToken("auth.token_file", a.Token, a.TokenFile); err != nil {
 		return err
 	}
-	if a.ReadToken, err = resolveToken("auth.read_token_file", a.ReadToken, a.ReadTokenFile); err != nil {
+	if a.ReadToken, err = ResolveToken("auth.read_token_file", a.ReadToken, a.ReadTokenFile); err != nil {
 		return err
 	}
 	if a.Mode == "token" && a.Token == "" {
@@ -57,9 +57,14 @@ func (a *AuthConfig) Normalize() error {
 	return nil
 }
 
-func resolveToken(label, val, file string) (string, error) {
-	if val != "" || file == "" {
-		return val, nil
+// ResolveToken returns val if set, otherwise reads and trims file (rejecting empty files).
+func ResolveToken(label, val, file string) (string, error) {
+	if v := strings.TrimSpace(val); v != "" {
+		return v, nil
+	}
+	file = strings.TrimSpace(file)
+	if file == "" {
+		return "", nil
 	}
 	b, err := os.ReadFile(file)
 	if err != nil {
@@ -145,7 +150,7 @@ func (n *NodeConfig) Normalize(name string) error {
 		return fmt.Errorf("node %q: light_drv_budget must be >= 0", name)
 	}
 	var err error
-	if n.AgentToken, err = resolveToken("node "+name+" agent_token_file", n.AgentToken, n.AgentTokenFile); err != nil {
+	if n.AgentToken, err = ResolveToken("node "+name+" agent_token_file", n.AgentToken, n.AgentTokenFile); err != nil {
 		return err
 	}
 	return nil
@@ -234,7 +239,7 @@ func (c *CoordinatorConfig) Normalize() error {
 		c.HistoryLimit = 50
 	}
 	var err error
-	if c.AgentToken, err = resolveToken("agent_token_file", c.AgentToken, c.AgentTokenFile); err != nil {
+	if c.AgentToken, err = ResolveToken("agent_token_file", c.AgentToken, c.AgentTokenFile); err != nil {
 		return err
 	}
 	if c.NodesFile != "" && !filepath.IsAbs(c.NodesFile) && c.RepoURL == "" {

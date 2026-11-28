@@ -4,8 +4,8 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
-	"path/filepath"
 	"sync"
 
 	"tangled.org/dunkirk.sh/stoker/internal/protocol"
@@ -104,41 +104,18 @@ func (h *HistoryStore) readLocked() ([]protocol.HistoryEntry, error) {
 			entries = append(entries, e)
 		}
 	}
-	if err := sc.Err(); err != nil {
-		return nil, err
-	}
-	return entries, nil
+	return entries, sc.Err()
 }
 
-func (h *HistoryStore) writeLocked(entries []protocol.HistoryEntry) (retErr error) {
-	if err := os.MkdirAll(filepath.Dir(h.path), 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(h.path), ".history-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	defer func() {
-		if retErr != nil {
-			_ = os.Remove(tmpPath)
+func (h *HistoryStore) writeLocked(entries []protocol.HistoryEntry) error {
+	return protocol.WriteFileAtomic(h.path, func(w io.Writer) error {
+		enc := json.NewEncoder(w)
+		enc.SetEscapeHTML(false)
+		for _, e := range entries {
+			if err := enc.Encode(e); err != nil {
+				return err
+			}
 		}
-	}()
-
-	enc := json.NewEncoder(tmp)
-	enc.SetEscapeHTML(false)
-	for _, e := range entries {
-		if err := enc.Encode(e); err != nil {
-			_ = tmp.Close()
-			return err
-		}
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpPath, h.path)
+		return nil
+	})
 }
