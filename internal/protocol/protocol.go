@@ -306,10 +306,16 @@ type PackageChange struct {
 }
 
 type ClosureDiff struct {
-	Added   []PackageChange `json:"added,omitempty"`
-	Removed []PackageChange `json:"removed,omitempty"`
-	Updated []PackageChange `json:"updated,omitempty"`
-	Summary string          `json:"summary,omitempty"`
+	Added        []PackageChange `json:"added,omitempty"`
+	Removed      []PackageChange `json:"removed,omitempty"`
+	Updated      []PackageChange `json:"updated,omitempty"`
+	FromPaths    int             `json:"from_paths,omitempty"`
+	ToPaths      int             `json:"to_paths,omitempty"`
+	AddedPaths   int             `json:"added_paths,omitempty"`
+	RemovedPaths int             `json:"removed_paths,omitempty"`
+	FromBytes    int64           `json:"from_bytes,omitempty"`
+	ToBytes      int64           `json:"to_bytes,omitempty"`
+	Summary      string          `json:"summary,omitempty"`
 }
 
 // --- NDJSON Helpers ---

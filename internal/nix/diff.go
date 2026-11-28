@@ -1,6 +1,8 @@
 package nix
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"sort"
@@ -8,6 +10,76 @@ import (
 
 	"tangled.org/dunkirk.sh/stoker/internal/protocol"
 )
+
+// PathInfo holds one store path and its NAR size from `nix path-info -r -s --json`.
+type PathInfo struct {
+	Path    string `json:"path"`
+	NarSize int64  `json:"narSize"`
+}
+
+// ParsePathInfoJSON supports both Nix <2.19 / Lix JSON arrays and Nix >=2.19 JSON maps.
+func ParsePathInfoJSON(data []byte) ([]PathInfo, error) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return nil, nil
+	}
+	if trimmed[0] == '[' {
+		var list []PathInfo
+		if err := json.Unmarshal(trimmed, &list); err != nil {
+			return nil, fmt.Errorf("decode path-info array: %w", err)
+		}
+		return list, nil
+	}
+	var m map[string]struct {
+		NarSize int64 `json:"narSize"`
+	}
+	if err := json.Unmarshal(trimmed, &m); err != nil {
+		return nil, fmt.Errorf("decode path-info map: %w", err)
+	}
+	out := make([]PathInfo, 0, len(m))
+	for p, entry := range m {
+		out = append(out, PathInfo{Path: p, NarSize: entry.NarSize})
+	}
+	return out, nil
+}
+
+// ComputeClosureDiffWithSizes compares two closures including path counts and NAR sizes.
+func ComputeClosureDiffWithSizes(fromInfo, toInfo []PathInfo) *protocol.ClosureDiff {
+	fromPaths := make([]string, len(fromInfo))
+	fromSet := make(map[string]struct{}, len(fromInfo))
+	var fromBytes int64
+	for i, p := range fromInfo {
+		fromPaths[i] = p.Path
+		fromSet[p.Path] = struct{}{}
+		fromBytes += p.NarSize
+	}
+
+	toPaths := make([]string, len(toInfo))
+	toSet := make(map[string]struct{}, len(toInfo))
+	var toBytes int64
+	for i, p := range toInfo {
+		toPaths[i] = p.Path
+		toSet[p.Path] = struct{}{}
+		toBytes += p.NarSize
+	}
+
+	diff := ComputeClosureDiff(fromPaths, toPaths)
+	diff.FromPaths = len(fromSet)
+	diff.ToPaths = len(toSet)
+	diff.FromBytes = fromBytes
+	diff.ToBytes = toBytes
+	for p := range toSet {
+		if _, ok := fromSet[p]; !ok {
+			diff.AddedPaths++
+		}
+	}
+	for p := range fromSet {
+		if _, ok := toSet[p]; !ok {
+			diff.RemovedPaths++
+		}
+	}
+	return diff
+}
 
 // ComputeClosureDiff compares two lists of store paths into added/removed/updated packages.
 func ComputeClosureDiff(fromPaths, toPaths []string) *protocol.ClosureDiff {

@@ -121,3 +121,24 @@ func TestLogTrackerInternalJSON(t *testing.T) {
 		t.Fatalf("BuiltCount = %d, want 1", tr.BuiltCount())
 	}
 }
+
+func TestParsePathInfoJSONAndSizes(t *testing.T) {
+	arrJSON := `[{"path":"/nix/store/0123456789abcdfghijklmnpqrsvwxyz-foo-1.0","narSize":1024},{"path":"/nix/store/1123456789abcdfghijklmnpqrsvwxyz-bar-1.0","narSize":2048}]`
+	mapJSON := `{"/nix/store/0123456789abcdfghijklmnpqrsvwxyz-foo-1.0":{"narSize":1024},"/nix/store/2123456789abcdfghijklmnpqrsvwxyz-bar-2.0":{"narSize":4096}}`
+
+	fromInfo, err := ParsePathInfoJSON([]byte(arrJSON))
+	if err != nil {
+		t.Fatalf("ParsePathInfoJSON array: %v", err)
+	}
+	toInfo, err := ParsePathInfoJSON([]byte(mapJSON))
+	if err != nil {
+		t.Fatalf("ParsePathInfoJSON map: %v", err)
+	}
+	diff := ComputeClosureDiffWithSizes(fromInfo, toInfo)
+	if diff.FromPaths != 2 || diff.ToPaths != 2 || diff.AddedPaths != 1 || diff.RemovedPaths != 1 {
+		t.Fatalf("unexpected path counts: %+v", diff)
+	}
+	if diff.FromBytes != 3072 || diff.ToBytes != 5120 {
+		t.Fatalf("unexpected byte sizes: from=%d to=%d", diff.FromBytes, diff.ToBytes)
+	}
+}

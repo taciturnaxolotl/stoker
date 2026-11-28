@@ -399,41 +399,31 @@ func (r *CLIRunner) ClosureDiff(ctx context.Context, fromPath, toPath string) (*
 		return &protocol.ClosureDiff{Summary: "closure packages unchanged (identical store path)"}, nil
 	}
 
-	var fromClosure, toClosure []string
+	var fromInfo, toInfo []PathInfo
 	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() error {
 		var err error
-		fromClosure, err = r.closurePaths(gctx, fromPath)
+		fromInfo, err = r.closureInfo(gctx, fromPath)
 		return err
 	})
 	g.Go(func() error {
 		var err error
-		toClosure, err = r.closurePaths(gctx, toPath)
+		toInfo, err = r.closureInfo(gctx, toPath)
 		return err
 	})
 	if err := g.Wait(); err != nil {
 		return nil, err
 	}
-	return ComputeClosureDiff(fromClosure, toClosure), nil
+	return ComputeClosureDiffWithSizes(fromInfo, toInfo), nil
 }
 
-func (r *CLIRunner) closurePaths(ctx context.Context, storePath string) ([]string, error) {
-	cmd := r.nixCmd(ctx, "path-info", "-r", storePath)
+func (r *CLIRunner) closureInfo(ctx context.Context, storePath string) ([]PathInfo, error) {
+	cmd := r.nixCmd(ctx, "path-info", "-r", "-s", "--json", storePath)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("nix path-info -r %s: %w: %s", storePath, err, strings.TrimSpace(stderr.String()))
+		return nil, fmt.Errorf("nix path-info -r -s --json %s: %w: %s", storePath, err, strings.TrimSpace(stderr.String()))
 	}
-	var paths []string
-	sc := bufio.NewScanner(&stdout)
-	for sc.Scan() {
-		if line := strings.TrimSpace(sc.Text()); line != "" {
-			paths = append(paths, line)
-		}
-	}
-	if err := sc.Err(); err != nil {
-		return nil, fmt.Errorf("scan path-info output: %w", err)
-	}
-	return paths, nil
+	return ParsePathInfoJSON(stdout.Bytes())
 }

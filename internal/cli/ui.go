@@ -130,6 +130,7 @@ type nodeProgress struct {
 	phase      protocol.EventPhase
 	status     string
 	stats      string
+	diff       *protocol.ClosureDiff
 	diffCounts string
 	active     []protocol.ActiveBuild
 	durationMS int64
@@ -237,6 +238,7 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 		np.active = *ev.Active
 	}
 	if ev.Diff != nil {
+		np.diff = ev.Diff
 		np.diffCounts = formatDiffCounts(ev.Diff)
 	}
 	if ev.Phase != protocol.PhaseBuild || ev.Status != "" || ev.Error != "" {
@@ -290,23 +292,8 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 						emitScroll(g, formatted)
 					}
 				}
-			} else if ev.Phase == protocol.PhaseDiff && ev.Diff != nil {
-				var diffBuf strings.Builder
-				renderPackageDiff(&diffBuf, ev.Diff, width)
-				prefix := styleNode.Render(ev.Node)
-				blank := strings.Repeat(" ", len(ev.Node))
-				first := true
-				for line := range strings.SplitSeq(strings.TrimRight(diffBuf.String(), "\n"), "\n") {
-					if line == "" {
-						continue
-					}
-					if first {
-						scrollLines = append(scrollLines, "  "+prefix+line)
-						first = false
-					} else {
-						scrollLines = append(scrollLines, "  "+blank+line)
-					}
-				}
+			} else if ev.Phase == protocol.PhaseDiff {
+				// Diff details are rendered cleanly in the final dix-style summary block.
 			} else if ev.Phase == protocol.PhaseActivate && ev.Msg != "" {
 				emitScroll(styleOK.Render(">"), stylePhase.Render("activating"))
 			} else if ev.Phase == protocol.PhaseRoute && ev.Msg != "" && !strings.Contains(ev.Msg, "(builder role)") {
@@ -348,6 +335,16 @@ func (u *deployUI) renderFrameLocked(scrollLines []string, final bool) {
 			footer = append(footer, fitSingleLine(u.formatNodeFooter(np, nameW), width))
 		}
 		if final {
+			for _, name := range u.order {
+				np := u.nodes[name]
+				if np.status == "ok" && np.diff != nil {
+					diffLines := formatNodeDiffSummary(np.name, np.diff, width)
+					if len(diffLines) > 0 {
+						footer = append(footer, styleDim.Render("---"))
+						footer = append(footer, diffLines...)
+					}
+				}
+			}
 			if summary := u.formatFinalSummaryLocked(); summary != "" {
 				footer = append(footer, styleDim.Render("---"))
 				footer = append(footer, fitSingleLine(summary, width))
@@ -845,6 +842,137 @@ func renderPackageDiff(out io.Writer, d *protocol.ClosureDiff, width int) {
 	if total > shown {
 		_, _ = fmt.Fprintln(out, styleDim.Render(fmt.Sprintf("  … +%d more package changes", total-shown)))
 	}
+	for _, line := range formatClosureMetrics(d, "  ") {
+		_, _ = fmt.Fprintln(out, line)
+	}
+}
+
+// formatNodeDiffSummary renders a compact dix/nh-style closure diff block for one host.
+func formatNodeDiffSummary(node string, d *protocol.ClosureDiff, width int) []string {
+	hasChanges := len(d.Updated) > 0 || len(d.Added) > 0 || len(d.Removed) > 0
+	hasMetrics := d.FromPaths > 0 || d.ToPaths > 0 || d.FromBytes > 0 || d.ToBytes > 0
+	if !hasChanges && !hasMetrics {
+		return nil
+	}
+
+	const maxItems = 12
+	var lines []string
+	lines = append(lines, styleNode.Render(node))
+
+	shown := 0
+	total := len(d.Updated) + len(d.Added) + len(d.Removed)
+	for _, u := range d.Updated {
+		if shown >= maxItems {
+			break
+		}
+		line := fmt.Sprintf("  %s %s %s %s %s",
+			styleWarn.Render("~"),
+			u.Name,
+			styleErrDim.Render(u.OldVersion),
+			styleDim.Render("→"),
+			styleOK.Render(u.NewVersion),
+		)
+		lines = append(lines, wrapLines(line, width, "    ")...)
+		shown++
+	}
+	for _, a := range d.Added {
+		if shown >= maxItems {
+			break
+		}
+		ver := ""
+		if a.NewVersion != "" {
+			ver = " " + styleOK.Render(a.NewVersion)
+		}
+		line := fmt.Sprintf("  %s %s%s", styleOK.Render("+"), a.Name, ver)
+		lines = append(lines, wrapLines(line, width, "    ")...)
+		shown++
+	}
+	for _, r := range d.Removed {
+		if shown >= maxItems {
+			break
+		}
+		ver := ""
+		if r.OldVersion != "" {
+			ver = " " + styleErrDim.Render(r.OldVersion)
+		}
+		line := fmt.Sprintf("  %s %s%s", styleErrDim.Render("-"), r.Name, ver)
+		lines = append(lines, wrapLines(line, width, "    ")...)
+		shown++
+	}
+	if total > shown {
+		lines = append(lines, styleDim.Render(fmt.Sprintf("  … +%d more package changes", total-shown)))
+	}
+	lines = append(lines, formatClosureMetrics(d, "  ")...)
+	return lines
+}
+
+func formatClosureMetrics(d *protocol.ClosureDiff, indent string) []string {
+	var lines []string
+	if d.FromPaths > 0 || d.ToPaths > 0 {
+		delta := ""
+		if d.AddedPaths > 0 || d.RemovedPaths > 0 {
+			delta = fmt.Sprintf(" (%s, %s)",
+				styleOK.Render(fmt.Sprintf("+%d", d.AddedPaths)),
+				styleErrDim.Render(fmt.Sprintf("-%d", d.RemovedPaths)),
+			)
+		}
+		lines = append(lines, fmt.Sprintf("%s%s %s %s %s%s",
+			indent,
+			styleDim.Render("PATHS:"),
+			styleErrDim.Render(fmt.Sprintf("%d", d.FromPaths)),
+			styleDim.Render("→"),
+			styleOK.Render(fmt.Sprintf("%d", d.ToPaths)),
+			delta,
+		))
+	}
+	if d.FromBytes > 0 || d.ToBytes > 0 {
+		lines = append(lines, fmt.Sprintf("%s%s  %s %s %s",
+			indent,
+			styleDim.Render("SIZE:"),
+			styleErrDim.Render(formatBytes(d.FromBytes)),
+			styleDim.Render("→"),
+			styleOK.Render(formatBytes(d.ToBytes)),
+		))
+		delta := d.ToBytes - d.FromBytes
+		diffStyle := styleOK
+		if delta > 0 {
+			diffStyle = styleWarn
+		}
+		lines = append(lines, fmt.Sprintf("%s%s  %s",
+			indent,
+			styleDim.Render("DIFF:"),
+			diffStyle.Render(formatSignedBytes(delta)),
+		))
+	}
+	return lines
+}
+
+func formatBytes(b int64) string {
+	const unit = 1024
+	abs := b
+	if abs < 0 {
+		abs = -abs
+	}
+	if abs < unit {
+		return fmt.Sprintf("%d B", b)
+	}
+	div, exp := int64(unit), 0
+	for n := abs / unit; n >= unit && exp < 3; n /= unit {
+		div *= unit
+		exp++
+	}
+	suffixes := []string{"KiB", "MiB", "GiB", "TiB"}
+	return fmt.Sprintf("%.2f %s", float64(b)/float64(div), suffixes[exp])
+}
+
+func formatSignedBytes(b int64) string {
+	if b > 0 {
+		return "+" + formatBytes(b)
+	}
+	if b < 0 {
+		return "-" + formatBytes(-b)
+	}
+	return "0 B"
 }
 
 func renderRollback(rawOut io.Writer, resp *protocol.RollbackResponse) {
