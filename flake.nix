@@ -23,7 +23,7 @@
             version = self.shortRev or "dev";
             src = self;
 
-            vendorHash = "sha256-09iMOqgwPgRaoBRk7Flt4j+Mvdaqwi/AQLUmYppppRk=";
+            vendorHash = "sha256-7ysE7Ckp1aCIBYCWj1n2ThUHCHc5zTUHlPr/mirik1w=";
 
             subPackages = [ "cmd/stoker" ];
 

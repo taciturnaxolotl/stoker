@@ -13,7 +13,6 @@ import (
 	"slices"
 	"time"
 
-	"charm.land/fang/v2"
 	"github.com/spf13/cobra"
 	"golang.org/x/sync/errgroup"
 
@@ -59,23 +58,26 @@ func (f *clientFlags) client() (*CoordinatorClient, error) {
 	return NewCoordinatorClient(baseURL, tok), nil
 }
 
-// Execute runs the stoker CLI with Charm fang styling and returns the process exit code.
+// Execute runs the stoker CLI and returns the process exit code.
 func Execute(ctx context.Context) int {
-	err := fang.Execute(ctx, NewRootCmd(),
-		fang.WithVersion(Version),
-		fang.WithColorSchemeFunc(fang.AnsiColorScheme),
-		fang.WithErrorHandler(func(w io.Writer, styles fang.Styles, err error) {
-			if errors.Is(err, errSilentExit) || (ctx.Err() != nil && errors.Is(err, context.Canceled)) {
-				return
-			}
-			fang.DefaultErrorHandler(w, styles, err)
-		}),
-	)
+	root := NewRootCmd()
+	root.Version = Version
+	root.SilenceUsage = true
+	root.SilenceErrors = true
+	root.SetHelpFunc(func(cmd *cobra.Command, _ []string) {
+		renderHelp(cmd)
+	})
+
+	err := root.ExecuteContext(ctx)
 	if err == nil {
 		return 0
 	}
 	if ctx.Err() != nil && errors.Is(err, context.Canceled) {
 		return 130
+	}
+	if !errors.Is(err, errSilentExit) {
+		w := termWriter(root.ErrOrStderr())
+		_, _ = fmt.Fprintf(w, "%s %s\n", styleErr.Render("error:"), cleanError(err.Error()))
 	}
 	return 1
 }

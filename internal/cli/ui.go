@@ -15,6 +15,8 @@ import (
 	"github.com/charmbracelet/colorprofile"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/term"
+	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	"tangled.org/dunkirk.sh/stoker/internal/protocol"
 )
@@ -637,4 +639,99 @@ func cleanError(s string) string {
 
 func formatDuration(ms int64) string {
 	return fmt.Sprintf("%.1fs", float64(ms)/1000.0)
+}
+
+// renderHelp renders flush-left, ANSI-themed help output for a Cobra command.
+func renderHelp(cmd *cobra.Command) {
+	out := termWriter(cmd.OutOrStdout())
+
+	desc := strings.TrimSpace(cmd.Long)
+	if desc == "" {
+		desc = strings.TrimSpace(cmd.Short)
+	}
+	if desc != "" {
+		_, _ = fmt.Fprintln(out, desc)
+		_, _ = fmt.Fprintln(out)
+	}
+
+	_, _ = fmt.Fprintln(out, styleBold.Render("USAGE"))
+	_, _ = fmt.Fprintf(out, "  %s\n", styleAccent.Render(cmd.UseLine()))
+
+	if cmd.HasAvailableSubCommands() {
+		printCommands := func(title string, cmds []*cobra.Command) {
+			if len(cmds) == 0 {
+				return
+			}
+			_, _ = fmt.Fprintf(out, "\n%s\n", styleBold.Render(strings.ToUpper(title)))
+			w := 0
+			for _, c := range cmds {
+				w = max(w, len(c.Name()))
+			}
+			for _, c := range cmds {
+				_, _ = fmt.Fprintf(out, "  %s  %s\n",
+					styleAccent.Render(fmt.Sprintf("%-*s", w, c.Name())),
+					styleDim.Render(c.Short),
+				)
+			}
+		}
+
+		for _, g := range cmd.Groups() {
+			var groupCmds []*cobra.Command
+			for _, c := range cmd.Commands() {
+				if c.IsAvailableCommand() && c.GroupID == g.ID {
+					groupCmds = append(groupCmds, c)
+				}
+			}
+			printCommands(g.Title, groupCmds)
+		}
+		var ungrouped []*cobra.Command
+		for _, c := range cmd.Commands() {
+			if c.IsAvailableCommand() && c.GroupID == "" {
+				ungrouped = append(ungrouped, c)
+			}
+		}
+		printCommands("Other Commands", ungrouped)
+	}
+
+	if cmd.HasAvailableLocalFlags() {
+		_, _ = fmt.Fprintf(out, "\n%s\n", styleBold.Render("FLAGS"))
+		var flags []*pflag.Flag
+		cmd.NonInheritedFlags().VisitAll(func(f *pflag.Flag) {
+			if !f.Hidden {
+				flags = append(flags, f)
+			}
+		})
+		renderFlags(out, flags)
+	}
+
+	if ex := strings.TrimSpace(cmd.Example); ex != "" {
+		_, _ = fmt.Fprintf(out, "\n%s\n", styleBold.Render("EXAMPLES"))
+		for line := range strings.SplitSeq(ex, "\n") {
+			_, _ = fmt.Fprintf(out, "  %s\n", styleDim.Render(strings.TrimSpace(line)))
+		}
+	}
+}
+
+func renderFlags(out io.Writer, flags []*pflag.Flag) {
+	labels := make([]string, len(flags))
+	w := 0
+	for i, f := range flags {
+		lbl := "--" + f.Name
+		if f.Shorthand != "" {
+			lbl = "-" + f.Shorthand + ", " + lbl
+		}
+		labels[i] = lbl
+		w = max(w, len(lbl))
+	}
+	for i, f := range flags {
+		def := ""
+		if f.DefValue != "" && f.DefValue != "false" && f.DefValue != "[]" {
+			def = styleDim.Render(" (default " + f.DefValue + ")")
+		}
+		_, _ = fmt.Fprintf(out, "  %s  %s%s\n",
+			stylePhase.Render(fmt.Sprintf("%-*s", w, labels[i])),
+			f.Usage,
+			def,
+		)
+	}
 }
