@@ -129,6 +129,7 @@ type nodeProgress struct {
 	phase      protocol.EventPhase
 	status     string
 	stats      string
+	active     []protocol.ActiveBuild
 	durationMS int64
 	startedAt  time.Time
 	finished   bool
@@ -227,6 +228,12 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 	if ev.DurationMS > 0 {
 		np.durationMS = ev.DurationMS
 	}
+	if ev.Active != nil {
+		np.active = *ev.Active
+	}
+	if ev.Phase != protocol.PhaseBuild || ev.Status != "" || ev.Error != "" {
+		np.active = nil
+	}
 
 	emitScroll := func(glyph, body string) {
 		if body == "" || body == np.lastLog {
@@ -265,13 +272,17 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 			if ev.Phase == protocol.PhaseBuild {
 				if stats, rest := splitBuildStats(ev.Msg); stats != "" {
 					np.stats = stats
-					if rest != "" {
+					// When the live active-build tree is driving progress, only emit warnings/errors
+					// to scrollback so the log stays quiet and high-signal.
+					if rest != "" && ev.Active == nil {
 						if g, formatted, ok := formatLogBody(rest); ok {
 							emitScroll(g, formatted)
 						}
 					}
-				} else if g, formatted, ok := formatLogBody(ev.Msg); ok {
-					emitScroll(g, formatted)
+				} else if ev.Active == nil {
+					if g, formatted, ok := formatLogBody(ev.Msg); ok {
+						emitScroll(g, formatted)
+					}
 				}
 			} else if ev.Phase == protocol.PhaseDiff && ev.Diff != nil {
 				var diffBuf strings.Builder
@@ -305,12 +316,18 @@ func (u *deployUI) renderFrameLocked(scrollLines []string, final bool) {
 	}
 
 	if len(u.order) > 0 {
-		if u.hasLogs {
-			ruleW := 40
-			if width > 0 {
-				ruleW = min(width, 60)
+		var treeLines []string
+		if !final {
+			treeLines = u.formatActiveTreeLocked(width)
+		}
+		if len(treeLines) > 0 {
+			if u.hasLogs {
+				footer = append(footer, styleDim.Render("---"))
 			}
-			footer = append(footer, styleDim.Render(strings.Repeat("─", ruleW)))
+			footer = append(footer, treeLines...)
+		}
+		if u.hasLogs || len(treeLines) > 0 {
+			footer = append(footer, styleDim.Render("---"))
 		}
 		nameW := 0
 		for _, name := range u.order {
@@ -350,6 +367,51 @@ func (u *deployUI) renderFrameLocked(scrollLines []string, final bool) {
 
 	_, _ = io.WriteString(u.out, buf.String())
 	u.footerLines = len(footer)
+}
+
+func (u *deployUI) formatActiveTreeLocked(width int) []string {
+	const maxPerNode = 5
+	var activeNodes []*nodeProgress
+	for _, name := range u.order {
+		if np := u.nodes[name]; !np.finished && len(np.active) > 0 {
+			activeNodes = append(activeNodes, np)
+		}
+	}
+	if len(activeNodes) == 0 {
+		return nil
+	}
+
+	showNodeHeader := len(activeNodes) > 1 || len(u.order) > 1
+	var lines []string
+	for _, np := range activeNodes {
+		if showNodeHeader {
+			lines = append(lines, fitSingleLine(styleDim.Render(np.name), width))
+		}
+		shown := min(len(np.active), maxPerNode)
+		hasOverflow := len(np.active) > shown
+		for i := range shown {
+			act := np.active[i]
+			conn := "├─"
+			if i == shown-1 && !hasOverflow {
+				conn = "└─"
+			}
+			glyph := styleDim.Render("↑")
+			if act.Kind == "fetch" {
+				glyph = styleDim.Render("↓")
+			}
+			phase := ""
+			if act.Phase != "" {
+				phase = " " + styleDim.Render("("+act.Phase+")")
+			}
+			line := fmt.Sprintf("%s %s %s%s", styleDim.Render(conn), glyph, styleDim.Render(act.Name), phase)
+			lines = append(lines, fitSingleLine(line, width))
+		}
+		if hasOverflow {
+			line := fmt.Sprintf("%s %s", styleDim.Render("└─"), styleDim.Render(fmt.Sprintf("… +%d more", len(np.active)-shown)))
+			lines = append(lines, fitSingleLine(line, width))
+		}
+	}
+	return lines
 }
 
 // formatLogBody classifies a build log line into a nom-style glyph + styled text.

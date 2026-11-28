@@ -183,16 +183,24 @@ type FleetStatusResponse struct {
 	Nodes           []NodeStatusSummary `json:"nodes"`
 }
 
+// ActiveBuild represents a single in-flight Nix build or fetch activity.
+type ActiveBuild struct {
+	Kind  string `json:"kind"` // "build" or "fetch"
+	Name  string `json:"name"`
+	Phase string `json:"phase,omitempty"`
+}
+
 // Event is a single NDJSON line streamed from coordinator to CLI / CI.
 type Event struct {
-	Timestamp  time.Time    `json:"ts"`
-	Node       string       `json:"node,omitempty"`
-	Phase      EventPhase   `json:"phase"`
-	Status     string       `json:"status,omitempty"`
-	Msg        string       `json:"msg,omitempty"`
-	DurationMS int64        `json:"duration_ms,omitempty"`
-	Diff       *ClosureDiff `json:"diff,omitempty"`
-	Error      string       `json:"error,omitempty"`
+	Timestamp  time.Time     `json:"ts"`
+	Node       string        `json:"node,omitempty"`
+	Phase      EventPhase    `json:"phase"`
+	Status     string        `json:"status,omitempty"`
+	Msg        string        `json:"msg,omitempty"`
+	DurationMS int64         `json:"duration_ms,omitempty"`
+	Diff       *ClosureDiff   `json:"diff,omitempty"`
+	Active     *[]ActiveBuild `json:"active,omitempty"`
+	Error      string         `json:"error,omitempty"`
 }
 
 // HistoryEntry is persisted in coordinator's history.jsonl ring buffer.
@@ -239,6 +247,7 @@ type BuildEvent struct {
 	Timestamp time.Time      `json:"ts"`
 	Type      BuildEventType `json:"type"`
 	Line      string         `json:"line,omitempty"`
+	Active    *[]ActiveBuild `json:"active,omitempty"`
 	OutPath   string         `json:"out_path,omitempty"`
 	DrvPath   string         `json:"drv_path,omitempty"`
 	BuiltDrvs int            `json:"built_drvs,omitempty"`

@@ -92,18 +92,29 @@ func TestComputeClosureDiff(t *testing.T) {
 func TestLogTrackerInternalJSON(t *testing.T) {
 	tr := NewLogTracker()
 
-	line, ok := tr.ParseLine(`@nix {"action":"start","id":10,"type":105,"fields":["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-stoker-0.1.drv",""],"text":"building '/nix/store/0123456789abcdfghijklmnpqrsvwxyz-stoker-0.1.drv'"}`)
+	line, active, ok := tr.ParseEvent(`@nix {"action":"start","id":10,"type":105,"fields":["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-stoker-0.1.drv",""],"text":"building '/nix/store/0123456789abcdfghijklmnpqrsvwxyz-stoker-0.1.drv'"}`)
 	if !ok || line != "↑ 1  building stoker-0.1" {
 		t.Fatalf("start build: ok=%v line=%q", ok, line)
 	}
+	if active == nil || len(*active) != 1 || (*active)[0].Name != "stoker-0.1" {
+		t.Fatalf("expected active build snapshot, got %+v", active)
+	}
 
-	line, ok = tr.ParseLine(`@nix {"action":"result","id":10,"type":104,"fields":["buildPhase"]}`)
+	line, active, ok = tr.ParseEvent(`@nix {"action":"result","id":10,"type":104,"fields":["buildPhase"]}`)
 	if !ok || line != "↑ 1  building stoker-0.1 (buildPhase)" {
 		t.Fatalf("setPhase: ok=%v line=%q", ok, line)
 	}
+	if active == nil || len(*active) != 1 || (*active)[0].Phase != "buildPhase" {
+		t.Fatalf("expected buildPhase in active snapshot, got %+v", active)
+	}
 
-	if _, ok := tr.ParseLine(`@nix {"action":"result","id":10,"type":101,"fields":["noisy compiler output"]}`); ok {
+	if _, _, ok := tr.ParseEvent(`@nix {"action":"result","id":10,"type":101,"fields":["noisy compiler output"]}`); ok {
 		t.Fatalf("expected raw build log line to be suppressed")
+	}
+
+	_, active, ok = tr.ParseEvent(`@nix {"action":"stop","id":10}`)
+	if !ok || active == nil || len(*active) != 0 {
+		t.Fatalf("expected stop to emit empty active snapshot, got ok=%v active=%+v", ok, active)
 	}
 
 	if tr.BuiltCount() != 1 {

@@ -1,10 +1,14 @@
 package nix
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
+
+	"tangled.org/dunkirk.sh/stoker/internal/protocol"
 )
 
 // Nix internal-json activity and result type codes (from nix/src/libutil/logging.hh).
@@ -53,23 +57,56 @@ func NewLogTracker() *LogTracker {
 
 func (t *LogTracker) BuiltCount() int { return t.builtCnt }
 
+// Active returns a deterministic snapshot of currently running Nix builds and fetches.
+func (t *LogTracker) Active() []protocol.ActiveBuild {
+	out := make([]protocol.ActiveBuild, 0, len(t.builds)+len(t.fetches))
+	for _, b := range t.builds {
+		out = append(out, protocol.ActiveBuild{Kind: "build", Name: b.name, Phase: b.phase})
+	}
+	for _, name := range t.fetches {
+		out = append(out, protocol.ActiveBuild{Kind: "fetch", Name: name})
+	}
+	slices.SortFunc(out, func(a, b protocol.ActiveBuild) int {
+		if a.Kind != b.Kind {
+			if a.Kind == "build" {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(a.Name, b.Name)
+	})
+	return out
+}
+
 // ParseLine consumes one stderr line from `nix build --log-format internal-json`
-// and returns a human-readable progress line if the UI should update.
+// and returns (progressLine, activeChanged, emit).
 func (t *LogTracker) ParseLine(line string) (string, bool) {
+	msg, _, emit := t.ParseEvent(line)
+	return msg, emit
+}
+
+// ParseEvent consumes one stderr line and returns an optional log line, an optional
+// active-activity snapshot pointer (non-nil when the active set changed), and whether to emit.
+func (t *LogTracker) ParseEvent(line string) (string, *[]protocol.ActiveBuild, bool) {
 	trimmed := strings.TrimSpace(line)
 	if !strings.HasPrefix(trimmed, "@nix ") {
 		if trimmed == "" || isNoisyGitLine(trimmed) {
-			return "", false
+			return "", nil, false
 		}
 		if strings.HasPrefix(trimmed, "building '/nix/store/") {
-			return "building " + extractDrvName(nil, trimmed), true
+			return "building " + extractDrvName(nil, trimmed), nil, true
 		}
-		return trimmed, true
+		return trimmed, nil, true
 	}
 
 	var ev internalLogEvent
 	if err := json.Unmarshal([]byte(trimmed[5:]), &ev); err != nil {
-		return "", false
+		return "", nil, false
+	}
+
+	snap := func() *[]protocol.ActiveBuild {
+		s := t.Active()
+		return &s
 	}
 
 	switch ev.Action {
@@ -79,18 +116,23 @@ func (t *LogTracker) ParseLine(line string) (string, bool) {
 			name := extractDrvName(ev.Fields, ev.Text)
 			t.builds[ev.ID] = &buildActivity{name: name}
 			t.builtCnt++
-			return t.formatProgress("building " + name), true
+			return t.formatProgress("building " + name), snap(), true
 		case actSubstitute, actCopyPath:
 			name := extractStoreLabel(ev.Fields, ev.Text)
 			if name != "" {
 				t.fetches[ev.ID] = name
-				return t.formatProgress("fetching " + name), true
+				return t.formatProgress("fetching " + name), snap(), true
 			}
 		}
 
 	case "stop":
+		_, wasBuild := t.builds[ev.ID]
+		_, wasFetch := t.fetches[ev.ID]
 		delete(t.builds, ev.ID)
 		delete(t.fetches, ev.ID)
+		if wasBuild || wasFetch {
+			return t.formatProgress(""), snap(), true
+		}
 
 	case "result":
 		switch ev.Type {
@@ -99,11 +141,10 @@ func (t *LogTracker) ParseLine(line string) (string, bool) {
 				var phase string
 				if json.Unmarshal(ev.Fields[0], &phase) == nil && phase != "" {
 					act.phase = phase
-					return t.formatProgress(fmt.Sprintf("building %s (%s)", act.name, phase)), true
+					return t.formatProgress(fmt.Sprintf("building %s (%s)", act.name, phase)), snap(), true
 				}
 			}
 		case resProgress:
-			// fields: [done, expected, running, failed]
 			if len(ev.Fields) >= 2 {
 				var done, expected int64
 				_ = json.Unmarshal(ev.Fields[0], &done)
@@ -115,20 +156,18 @@ func (t *LogTracker) ParseLine(line string) (string, bool) {
 				}
 			}
 		case resBuildLogLine:
-			// Suppress noisy compiler stdout unless it looks like an error;
-			// Nix prints the full error tail via action="msg" on failure.
-			return "", false
+			return "", nil, false
 		}
 
 	case "msg":
 		if ev.Level <= 1 && ev.Msg != "" {
 			first, _, _ := strings.Cut(strings.TrimSpace(ev.Msg), "\n")
 			if first != "" && !isNoisyGitLine(first) {
-				return first, true
+				return first, nil, true
 			}
 		}
 	}
-	return "", false
+	return "", nil, false
 }
 
 func isNoisyGitLine(s string) bool {
@@ -151,6 +190,9 @@ func (t *LogTracker) formatProgress(detail string) string {
 	}
 	if len(stats) == 0 {
 		return detail
+	}
+	if detail == "" {
+		return strings.Join(stats, " ")
 	}
 	return strings.Join(stats, " ") + "  " + detail
 }

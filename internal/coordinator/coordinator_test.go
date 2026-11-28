@@ -53,9 +53,9 @@ func (f *fakeNix) EvalToplevel(context.Context, string, string) (nix.EvalResult,
 func (f *fakeNix) DryRunBuild(context.Context, string, string) ([]string, error) {
 	return f.dryRunDrvs, nil
 }
-func (f *fakeNix) Build(_ context.Context, _, _, _ string, onLine func(string)) (string, int, error) {
+func (f *fakeNix) Build(_ context.Context, _, _, _ string, onLine func(string, *[]protocol.ActiveBuild)) (string, int, error) {
 	if onLine != nil {
-		onLine("building '/nix/store/2123456789abcdfghijklmnpqrsvwxyz-etc.drv'...")
+		onLine("building '/nix/store/2123456789abcdfghijklmnpqrsvwxyz-etc.drv'...", nil)
 	}
 	return f.evalOut, 1, nil
 }

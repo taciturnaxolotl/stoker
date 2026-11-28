@@ -132,8 +132,8 @@ func (s *Server) deployNode(
 		System:           node.System,
 		PushCache:        s.cfg.PushCacheOnLocalBuild || offloaded,
 		RequireCachePush: offloaded,
-	}, func(line string) {
-		emit(protocol.Event{Node: node.Name, Phase: protocol.PhaseBuild, Msg: line})
+	}, func(line string, active *[]protocol.ActiveBuild) {
+		emit(protocol.Event{Node: node.Name, Phase: protocol.PhaseBuild, Msg: line, Active: active})
 	})
 	if err != nil {
 		return fail(protocol.PhaseBuild, "failed", evalRes.OutPath, evalRes.DrvPath, nil, err.Error())
