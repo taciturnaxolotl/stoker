@@ -1,18 +1,8 @@
-# stoker
+<p align="center">
+    <img src="https://l4.dunkirk.sh/i/v0wSyTricnBD.svg" alt="stoker title graphic" />
+</p>
 
-Warm-store deployment orchestrator for NixOS and nix-darwin fleets.
-
-`stoker` ships as a single Go binary with three modes:
-- **`stoker coordinator`**: keeps a persistent git mirror and warm Nix eval cache, diffs exact toplevel derivations against live hosts, routes builds (local vs. fallback builder), and streams NDJSON deploy progress.
-- **`stoker agent`**: root daemon on each NixOS or nix-darwin host exposing a minimal HTTP API for status, local/offloaded builds, detached activation, and watchdog rollback.
-- **`stoker` CLI**: triggers deploys, diffs, status checks, rollbacks, and deploy history from any workstation or CI runner.
-
-## Highlights
-- **Flexible auth**: Tailscale `LocalClient.WhoIs` (tags, users, MagicDNS nodes/FQDNs) by default, or bearer tokens (`auth.mode = "token"`) for non-Tailscale networks.
-- **Exact `.drv` diffing**: evaluates `outPath` + `drvPath` in a single `nix eval` call and skips unchanged hosts in seconds.
-- **Smart build routing**: `role = "builder"` builds locally against its warm store; `role = "light"` builds trivial config derivations locally and offloads heavy compiles to a matching `builder_fallback` with synchronous cache push.
-- **Crash-safe rollback**: activations run in detached systemd units (NixOS) or detached process groups (nix-darwin) so self-upgrades never kill the switch. An independent watchdog reverts automatically if `/confirm` does not arrive before the deadline. NixOS supports two-stage `test` -> `/confirm` -> `boot`.
-- **Flexible fleet inventory**: declare nodes inline in `coordinator.toml` or load them from a JSON/TOML `nodes_file` inside your flake repo.
+Stoker is a deploy system for nix that runs deploys on each host keeping a eval cache so that remote evals (from ci or wherever else) are much faster than usual. It is split up into a coordinator service, agent service, and local cli and has rollback similar to [deploy-rs](https://github.com/serokell/deploy-rs) magic rollback.
 
 ## Quick Start
 
