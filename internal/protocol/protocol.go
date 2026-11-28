@@ -40,7 +40,9 @@ type ActivationStatus string
 const (
 	ActivationActivating      ActivationStatus = "activating"
 	ActivationAwaitingConfirm ActivationStatus = "awaiting_confirm"
+	ActivationConfirming      ActivationStatus = "confirming"
 	ActivationConfirmed       ActivationStatus = "confirmed"
+	ActivationRollingBack     ActivationStatus = "rolling_back"
 	ActivationRolledBack      ActivationStatus = "rolled_back"
 	ActivationFailed          ActivationStatus = "failed"
 )
@@ -72,22 +74,24 @@ const (
 // PendingState is persisted atomically on the agent so both the agent
 // (across self-upgrades) and the independent watchdog share the same truth.
 type PendingState struct {
-	DeployID           string           `json:"deploy_id"`
-	PreviousPath       string           `json:"previous_path"`
-	TargetPath         string           `json:"target_path"`
-	DrvPath            string           `json:"drv_path,omitempty"`
-	Rev                string           `json:"rev,omitempty"`
-	PreviousGeneration int              `json:"previous_generation,omitempty"`
-	Platform           string           `json:"platform"`
-	TwoStage           bool             `json:"two_stage,omitempty"`
-	ConfirmTimeout     Duration         `json:"confirm_timeout,omitzero"`
-	StartedAt          time.Time        `json:"started_at"`
-	ConfirmDeadline    time.Time        `json:"confirm_deadline"`
-	Status             ActivationStatus `json:"status"`
-	Error              string           `json:"error,omitempty"`
-	WatchdogUnit       string           `json:"watchdog_unit,omitempty"`
-	WatchdogPID        int              `json:"watchdog_pid,omitempty"`
-	LogFile            string           `json:"log_file,omitempty"`
+	DeployID        string           `json:"deploy_id"`
+	PreviousPath    string           `json:"previous_path"`
+	TargetPath      string           `json:"target_path"`
+	DrvPath         string           `json:"drv_path,omitempty"`
+	Rev             string           `json:"rev,omitempty"`
+	Platform        string           `json:"platform"`
+	TwoStage        bool             `json:"two_stage,omitempty"`
+	ConfirmTimeout  Duration         `json:"confirm_timeout,omitzero"`
+	StartedAt       time.Time        `json:"started_at"`
+	ConfirmDeadline time.Time        `json:"confirm_deadline"`
+	Status          ActivationStatus `json:"status"`
+	Error           string           `json:"error,omitempty"`
+	ActivatorUnit   string           `json:"activator_unit,omitempty"`
+	ActivatorPID    int              `json:"activator_pid,omitempty"`
+	WatchdogUnit    string           `json:"watchdog_unit,omitempty"`
+	WatchdogPID     int              `json:"watchdog_pid,omitempty"`
+	LogFile         string           `json:"log_file,omitempty"`
+	Diff            *ClosureDiff     `json:"diff,omitempty"`
 }
 
 // --- Coordinator API ---
