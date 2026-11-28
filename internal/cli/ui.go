@@ -114,6 +114,7 @@ type deployUI struct {
 	tty    bool
 
 	mu          sync.Mutex
+	startedAt   time.Time
 	order       []string
 	nodes       map[string]*nodeProgress
 	fetchMsg    string
@@ -139,10 +140,11 @@ type nodeProgress struct {
 
 func newDeployUI(rawOut io.Writer) *deployUI {
 	ui := &deployUI{
-		rawOut: rawOut,
-		out:    termWriter(rawOut),
-		tty:    isTTY(rawOut),
-		nodes:  make(map[string]*nodeProgress),
+		rawOut:    rawOut,
+		out:       termWriter(rawOut),
+		tty:       isTTY(rawOut),
+		startedAt: time.Now(),
+		nodes:     make(map[string]*nodeProgress),
 	}
 	if ui.tty {
 		_, _ = fmt.Fprint(ui.out, ansiHideCursor)
@@ -308,7 +310,7 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 			} else if ev.Phase == protocol.PhaseActivate && ev.Msg != "" {
 				emitScroll(styleOK.Render(">"), stylePhase.Render("activating"))
 			} else if ev.Phase == protocol.PhaseRoute && ev.Msg != "" && !strings.Contains(ev.Msg, "(builder role)") {
-				emitScroll(styleAccent.Render("→"), styleDim.Render(ev.Msg))
+				emitScroll(styleAccent.Render("→"), ev.Msg)
 			}
 		}
 	}
@@ -344,6 +346,12 @@ func (u *deployUI) renderFrameLocked(scrollLines []string, final bool) {
 		for _, name := range u.order {
 			np := u.nodes[name]
 			footer = append(footer, fitSingleLine(u.formatNodeFooter(np, nameW), width))
+		}
+		if final {
+			if summary := u.formatFinalSummaryLocked(); summary != "" {
+				footer = append(footer, styleDim.Render("---"))
+				footer = append(footer, fitSingleLine(summary, width))
+			}
 		}
 	}
 
@@ -434,17 +442,17 @@ func formatLogBody(msg string) (string, string, bool) {
 	}
 	switch {
 	case strings.HasPrefix(s, "building "):
-		return styleAccent.Render("↑"), styleDim.Render("building ") + strings.TrimPrefix(s, "building "), true
+		return styleAccent.Render("↑"), s, true
 	case strings.HasPrefix(s, "fetching "):
-		return stylePhase.Render("↓"), styleDim.Render(s), true
+		return stylePhase.Render("↓"), s, true
 	case strings.HasPrefix(s, "warning:") || strings.HasPrefix(s, "Warning:"):
 		return styleWarn.Render("⚠"), styleWarn.Render(s), true
 	case strings.HasPrefix(s, "error:") || strings.HasPrefix(s, "Error:"):
 		return styleErr.Render("✗"), styleErrDim.Render(s), true
 	case strings.HasPrefix(s, "pushing ") || strings.HasPrefix(s, "cache push"):
-		return styleOK.Render("↑"), styleDim.Render(cleanBuildSummary(s)), true
+		return styleOK.Render("↑"), cleanBuildSummary(s), true
 	default:
-		return styleDim.Render("·"), styleDim.Render(s), true
+		return styleDim.Render("·"), s, true
 	}
 }
 
@@ -457,9 +465,8 @@ func isNoisyLogLine(s string) bool {
 }
 
 func cleanBuildSummary(s string) string {
-	if idx := strings.Index(s, " -> "); idx >= 0 {
-		right := strings.TrimSpace(s[idx+4:])
-		return s[:idx] + " → " + shortStoreName(right)
+	if left, right, ok := strings.Cut(s, " -> "); ok {
+		return left + " → " + shortStoreName(strings.TrimSpace(right))
 	}
 	if idx := strings.Index(s, "/nix/store/"); idx >= 0 {
 		end := idx + len("/nix/store/")
@@ -474,9 +481,65 @@ func cleanBuildSummary(s string) string {
 func formatBuildSummary(s string) string {
 	cleaned := strings.Replace(cleanBuildSummary(s), " derivations ", " drvs ", 1)
 	if left, right, ok := strings.Cut(cleaned, " → "); ok {
-		return styleDim.Render(left+" → ") + styleOK.Render(right)
+		return left + " " + styleDim.Render("→") + " " + styleOK.Render(right)
 	}
-	return styleDim.Render(cleaned)
+	return cleaned
+}
+
+func (u *deployUI) formatFinalSummaryLocked() string {
+	var deployed, unchanged, dryRun, failed int
+	for _, name := range u.order {
+		switch u.nodes[name].status {
+		case "ok":
+			deployed++
+		case "skipped":
+			unchanged++
+		case "dry_run":
+			dryRun++
+		default:
+			failed++
+		}
+	}
+
+	var parts []string
+	if deployed > 0 {
+		parts = append(parts, styleOK.Render(fmt.Sprintf("%d deployed", deployed)))
+	}
+	if dryRun > 0 {
+		parts = append(parts, styleWarn.Render(fmt.Sprintf("%d would deploy", dryRun)))
+	}
+	if unchanged > 0 {
+		parts = append(parts, styleDim.Render(fmt.Sprintf("%d unchanged", unchanged)))
+	}
+	if failed > 0 {
+		parts = append(parts, styleErr.Render(fmt.Sprintf("%d failed", failed)))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+
+	elapsed := time.Since(u.startedAt)
+	var dur string
+	if elapsed >= time.Minute {
+		dur = fmt.Sprintf("%dm%02ds", int(elapsed.Minutes()), int(elapsed.Seconds())%60)
+	} else {
+		dur = fmt.Sprintf("%.1fs", elapsed.Seconds())
+	}
+
+	var icon string
+	switch {
+	case failed > 0:
+		icon = styleErr.Render("✗")
+	case deployed > 0:
+		icon = styleOK.Render("✓")
+	case dryRun > 0:
+		icon = styleWarn.Render("○")
+	default:
+		icon = styleDim.Render("·")
+	}
+
+	sep := styleDim.Render(" · ")
+	return fmt.Sprintf("%s %s%s%s", icon, strings.Join(parts, sep), sep, styleDim.Render(dur))
 }
 
 func formatDiffCounts(d *protocol.ClosureDiff) string {
@@ -498,14 +561,16 @@ func (u *deployUI) formatNodeFooter(np *nodeProgress, nameW int) string {
 	switch {
 	case !np.finished:
 		icon = styleAccent.Render(spinnerFrames[u.frame%len(spinnerFrames)])
-		state = stylePhase.Render(string(np.phase))
-		if np.phase == protocol.PhaseActivate {
+		switch np.phase {
+		case protocol.PhaseActivate:
 			state = styleNode.Render(string(np.phase))
-		} else if np.phase == protocol.PhaseBuild {
+		case protocol.PhaseBuild:
 			state = styleAccent.Render(string(np.phase))
 			if np.stats != "" {
 				state += " " + styleDim.Render(np.stats)
 			}
+		default:
+			state = stylePhase.Render(string(np.phase))
 		}
 	case np.status == "ok":
 		icon = styleOK.Render("✓")
