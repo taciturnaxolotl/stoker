@@ -1,0 +1,22 @@
+# Example agent configuration (/etc/stoker/agent.toml)
+
+listen_port = 7421
+# listen_addr = "127.0.0.1:7421" # optional; omit to auto-bind to Tailscale IPs
+
+platform = "nixos" # or "darwin"
+state_dir = "/run/stoker" # /var/run/stoker on darwin
+persist_dir = "/var/lib/stoker"
+confirm_timeout = "60s"
+activation_timeout = "240s"
+two_stage = true # NixOS: switch-to-configuration test, then boot after /confirm
+
+# Optional binary cache push command (required on hosts acting as builder_fallback)
+# cache_push_cmd = ["attic", "push", "my-cache"]
+# cache_push_cmd = ["cachix", "push", "my-cache"]
+
+[auth]
+mode = "tailscale" # "tailscale", "token", or "none"
+allowed_nodes = ["coordinator"] # short MagicDNS name, full FQDN, or Tailscale NodeID
+allowed_tags = ["tag:stoker-coordinator"]
+read_allowed_users = ["you@example.com"]
+# token_file = "/run/secrets/stoker-agent-token"

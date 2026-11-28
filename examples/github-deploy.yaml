@@ -1,0 +1,32 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: stoker-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@v3
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:deploy
+
+      - name: Install stoker
+        run: |
+          # Replace with your release URL or prebuilt artifact
+          curl -fsSL https://example.com/stoker-linux-amd64 -o /usr/local/bin/stoker
+          chmod +x /usr/local/bin/stoker
+
+      - name: Deploy changed hosts
+        env:
+          STOKER_COORDINATOR: ${{ vars.STOKER_COORDINATOR }}
+        run: stoker deploy --rev "${{ github.sha }}"

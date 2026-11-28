@@ -14,10 +14,11 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
-	"sync"
 	"syscall"
 	"text/tabwriter"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 
 	"tangled.org/dunkirk.sh/stoker/internal/agent"
 	"tangled.org/dunkirk.sh/stoker/internal/auth"
@@ -71,6 +72,13 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+			fmt.Fprintln(stderr, "interrupted")
+			return 130
+		}
 		if !errors.Is(err, errSilentExit) {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 		}
@@ -88,15 +96,16 @@ Usage:
   stoker deploy       [--coordinator URL] [--node a,b] [--rev REF] [--dry-run] [--force] [--json]
   stoker diff         [--coordinator URL] [--node a,b] [--rev REF] [--json]
   stoker status       [--coordinator URL] [--json]
-  stoker rollback     [--coordinator URL] <node...> [--json]
+  stoker rollback     [--coordinator URL] [--json] <node...>
   stoker history      [--coordinator URL] [--node NAME] [--limit 20] [--json]
   stoker coordinator  [--config /etc/stoker/coordinator.toml]
   stoker agent        [--config /etc/stoker/agent.toml]
   stoker version
 
 Environment:
-  STOKER_COORDINATOR  Coordinator address (e.g. coordinator:7420 or http://coordinator:7420)
+  STOKER_COORDINATOR  Coordinator address (e.g. coordinator:7420 or https://coordinator.example.com)
   STOKER_TOKEN        Optional bearer token when coordinator uses auth.mode = "token"
+  STOKER_TOKEN_FILE   Optional path to bearer token file
 `)
 }
 
@@ -106,20 +115,31 @@ type commonFlags struct {
 	asJSON      bool
 }
 
-func bindCommonFlags(fs *flag.FlagSet, c *commonFlags) {
+func newFlagSet(name string, stderr io.Writer) (*flag.FlagSet, *commonFlags) {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	c := &commonFlags{}
 	fs.StringVar(&c.coordinator, "coordinator", "", "coordinator address (or STOKER_COORDINATOR)")
 	fs.StringVar(&c.coordinator, "c", "", "coordinator address (shorthand)")
 	fs.StringVar(&c.token, "token", "", "optional bearer token (or STOKER_TOKEN)")
 	fs.BoolVar(&c.asJSON, "json", false, "output raw JSON")
+	return fs, c
 }
 
-func newClientFromFlags(c commonFlags) (*CoordinatorClient, error) {
-	cfg := LoadClientConfig()
+func (c *commonFlags) client() (*CoordinatorClient, error) {
+	cfg, err := LoadClientConfig()
+	if err != nil {
+		return nil, err
+	}
 	baseURL, err := ResolveCoordinatorURL(c.coordinator, cfg)
 	if err != nil {
 		return nil, err
 	}
-	return NewCoordinatorClient(baseURL, ResolveToken(c.token, cfg)), nil
+	tok, err := ResolveToken(c.token, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return NewCoordinatorClient(baseURL, tok), nil
 }
 
 type stringList []string
@@ -135,16 +155,13 @@ func (s *stringList) Set(v string) error {
 }
 
 func cmdDeploy(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	fs := flag.NewFlagSet("deploy", flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	fs, common := newFlagSet("deploy", stderr)
 	var (
-		common commonFlags
 		nodes  stringList
 		rev    string
 		dryRun bool
 		force  bool
 	)
-	bindCommonFlags(fs, &common)
 	fs.Var(&nodes, "node", "target node(s), comma-separated or repeatable")
 	fs.StringVar(&rev, "rev", "", "git branch, tag, or commit SHA (defaults to coordinator default_branch)")
 	fs.BoolVar(&dryRun, "dry-run", false, "evaluate and show changes without building or activating")
@@ -154,7 +171,7 @@ func cmdDeploy(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	}
 	nodes = append(nodes, fs.Args()...)
 
-	client, err := newClientFromFlags(common)
+	client, err := common.client()
 	if err != nil {
 		return err
 	}
@@ -205,14 +222,11 @@ func printEvent(w io.Writer, ev protocol.Event) {
 }
 
 func cmdDiff(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	fs := flag.NewFlagSet("diff", flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	fs, common := newFlagSet("diff", stderr)
 	var (
-		common commonFlags
-		nodes  stringList
-		rev    string
+		nodes stringList
+		rev   string
 	)
-	bindCommonFlags(fs, &common)
 	fs.Var(&nodes, "node", "target node(s), comma-separated or repeatable")
 	fs.StringVar(&rev, "rev", "", "git branch, tag, or commit SHA")
 	if err := fs.Parse(args); err != nil {
@@ -220,7 +234,7 @@ func cmdDiff(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	}
 	nodes = append(nodes, fs.Args()...)
 
-	client, err := newClientFromFlags(common)
+	client, err := common.client()
 	if err != nil {
 		return err
 	}
@@ -254,15 +268,12 @@ func cmdDiff(ctx context.Context, args []string, stdout, stderr io.Writer) error
 }
 
 func cmdStatus(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	fs := flag.NewFlagSet("status", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	var common commonFlags
-	bindCommonFlags(fs, &common)
+	fs, common := newFlagSet("status", stderr)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	client, err := newClientFromFlags(common)
+	client, err := common.client()
 	if err != nil {
 		return err
 	}
@@ -306,10 +317,7 @@ func cmdStatus(ctx context.Context, args []string, stdout, stderr io.Writer) err
 }
 
 func cmdRollback(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	fs := flag.NewFlagSet("rollback", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	var common commonFlags
-	bindCommonFlags(fs, &common)
+	fs, common := newFlagSet("rollback", stderr)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -318,7 +326,7 @@ func cmdRollback(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		return errors.New("rollback requires at least one node name")
 	}
 
-	client, err := newClientFromFlags(common)
+	client, err := common.client()
 	if err != nil {
 		return err
 	}
@@ -326,17 +334,24 @@ func cmdRollback(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	if err != nil {
 		return err
 	}
-	if common.asJSON {
-		return writePrettyJSON(stdout, resp)
-	}
 
 	anyErr := false
 	for _, r := range resp.Results {
 		if r.Error != "" {
 			anyErr = true
-			fmt.Fprintf(stdout, "%-16s FAILED: %s\n", r.Node, r.Error)
-		} else {
-			fmt.Fprintf(stdout, "%-16s %s -> %s\n", r.Node, r.Status, filepath.Base(r.PreviousPath))
+		}
+	}
+	if common.asJSON {
+		if err := writePrettyJSON(stdout, resp); err != nil {
+			return err
+		}
+	} else {
+		for _, r := range resp.Results {
+			if r.Error != "" {
+				fmt.Fprintf(stdout, "%-16s FAILED: %s\n", r.Node, r.Error)
+			} else {
+				fmt.Fprintf(stdout, "%-16s %s -> %s\n", r.Node, r.Status, filepath.Base(r.PreviousPath))
+			}
 		}
 	}
 	if anyErr {
@@ -346,21 +361,18 @@ func cmdRollback(ctx context.Context, args []string, stdout, stderr io.Writer) e
 }
 
 func cmdHistory(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	fs := flag.NewFlagSet("history", flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	fs, common := newFlagSet("history", stderr)
 	var (
-		common commonFlags
-		node   string
-		limit  int
+		node  string
+		limit int
 	)
-	bindCommonFlags(fs, &common)
 	fs.StringVar(&node, "node", "", "filter history by node name")
 	fs.IntVar(&limit, "limit", 20, "maximum entries to show")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	client, err := newClientFromFlags(common)
+	client, err := common.client()
 	if err != nil {
 		return err
 	}
@@ -490,38 +502,47 @@ func serveHTTP(ctx context.Context, role, listenAddr string, port int, handler h
 	if err != nil {
 		return err
 	}
+	if len(listeners) == 0 {
+		return errors.New("no listen addresses available")
+	}
 
 	httpSrv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 15 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
 
-	errCh := make(chan error, len(listeners))
-	var wg sync.WaitGroup
+	g, gctx := errgroup.WithContext(ctx)
 	for _, ln := range listeners {
 		logger.Printf("listening on %s", ln.Addr())
-		wg.Add(1)
-		go func(l net.Listener) {
-			defer wg.Done()
-			if err := httpSrv.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				errCh <- err
+		g.Go(func() error {
+			if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				return err
 			}
-		}(ln)
+			return nil
+		})
 	}
 
-	select {
-	case <-ctx.Done():
-		logger.Printf("shutting down")
-		shutCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		_ = httpSrv.Shutdown(shutCtx)
-		wg.Wait()
-		return nil
-	case err := <-errCh:
+	g.Go(func() error {
+		<-gctx.Done()
+		if ctx.Err() != nil {
+			logger.Printf("shutting down")
+			shutCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			if err := httpSrv.Shutdown(shutCtx); err != nil {
+				_ = httpSrv.Close()
+				return fmt.Errorf("graceful shutdown: %w", err)
+			}
+			return nil
+		}
 		_ = httpSrv.Close()
-		wg.Wait()
-		return err
-	}
+		for _, ln := range listeners {
+			_ = ln.Close()
+		}
+		return nil
+	})
+
+	return g.Wait()
 }
 
 func writePrettyJSON(w io.Writer, v any) error {

@@ -1,0 +1,52 @@
+# Example coordinator configuration (/etc/stoker/coordinator.toml)
+# Works out of the box with Tailscale WhoIs auth, or switch auth.mode = "token"
+# for non-Tailscale / WireGuard / LAN deployments.
+
+listen_port = 7420
+# listen_addr = "127.0.0.1:7420" # optional; omit to auto-bind to Tailscale IPs
+
+repo_url = "https://github.com/your-org/your-nix-config.git"
+default_branch = "main"
+# allowed_branches = ["main", "staging"] # defaults to [default_branch]; use ["*"] to allow any branch
+
+workdir = "/var/lib/stoker/repo"
+state_dir = "/var/lib/stoker"
+push_cache_on_local_build = false
+
+# Optional: load node definitions from a JSON or TOML file inside the repo
+# (or an absolute path on disk). Explicit [nodes.*] below override file entries.
+# nodes_file = "deploy-targets.json"
+
+[auth]
+mode = "tailscale" # "tailscale", "token", or "none"
+allowed_tags = ["tag:deploy"]
+allowed_users = ["you@example.com"]
+allow_all_tailnet_read = true
+# token_file = "/run/secrets/stoker-write-token"
+# read_token_file = "/run/secrets/stoker-read-token"
+
+[nodes.builder-linux]
+address = "builder-linux:7421"
+system = "x86_64-linux"
+platform = "nixos"
+flake_attr = "nixosConfigurations.builder-linux"
+role = "builder"
+
+[nodes.mac-studio]
+address = "mac-studio:7421"
+system = "aarch64-darwin"
+platform = "darwin"
+flake_attr = "darwinConfigurations.mac-studio"
+role = "builder"
+extra_systems = ["aarch64-linux"] # e.g. via nix.linux-builder
+
+[nodes.edge-vps]
+address = "edge-vps:7421"
+system = "aarch64-linux"
+platform = "nixos"
+flake_attr = "nixosConfigurations.edge-vps"
+role = "light"
+builder_fallback = "mac-studio"
+light_drv_budget = 25 # set to 0 to always offload builds
+allow_local_fallback = true
+# health_check_url = "http://edge-vps:8080/healthz"
