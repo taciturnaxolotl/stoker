@@ -333,18 +333,11 @@ func (u *deployUI) renderFrameLocked(scrollLines []string, final bool) {
 		for _, name := range u.order {
 			np := u.nodes[name]
 			footer = append(footer, fitSingleLine(u.formatNodeFooter(np, nameW), width))
+			if final && np.status == "ok" && np.diff != nil {
+				footer = append(footer, formatDiffLines(np.diff, width)...)
+			}
 		}
 		if final {
-			for _, name := range u.order {
-				np := u.nodes[name]
-				if np.status == "ok" && np.diff != nil {
-					diffLines := formatNodeDiffSummary(np.name, np.diff, width)
-					if len(diffLines) > 0 {
-						footer = append(footer, styleDim.Render("---"))
-						footer = append(footer, diffLines...)
-					}
-				}
-			}
 			if summary := u.formatFinalSummaryLocked(); summary != "" {
 				footer = append(footer, styleDim.Render("---"))
 				footer = append(footer, fitSingleLine(summary, width))
@@ -787,63 +780,15 @@ func renderDiff(rawOut io.Writer, resp *protocol.DiffResponse) {
 	}
 }
 
-// renderPackageDiff prints a compact, nh/nvd-inspired indented package change list.
+// renderPackageDiff prints a compact, dix/nh-style indented package change list.
 func renderPackageDiff(out io.Writer, d *protocol.ClosureDiff, width int) {
-	const maxItems = 12
-	shown := 0
-	total := len(d.Updated) + len(d.Added) + len(d.Removed)
-	if total == 0 {
-		return
-	}
-
-	for _, u := range d.Updated {
-		if shown >= maxItems {
-			break
-		}
-		line := fmt.Sprintf("  %s %s %s %s %s",
-			styleWarn.Render("~"),
-			u.Name,
-			styleDim.Render(u.OldVersion),
-			styleDim.Render("→"),
-			styleOK.Render(u.NewVersion),
-		)
-		writeWrapped(out, line, width, "    ")
-		shown++
-	}
-	for _, a := range d.Added {
-		if shown >= maxItems {
-			break
-		}
-		ver := ""
-		if a.NewVersion != "" {
-			ver = " " + styleDim.Render(a.NewVersion)
-		}
-		line := fmt.Sprintf("  %s %s%s", styleOK.Render("+"), a.Name, ver)
-		writeWrapped(out, line, width, "    ")
-		shown++
-	}
-	for _, r := range d.Removed {
-		if shown >= maxItems {
-			break
-		}
-		ver := ""
-		if r.OldVersion != "" {
-			ver = " " + styleDim.Render(r.OldVersion)
-		}
-		line := fmt.Sprintf("  %s %s%s", styleErrDim.Render("-"), r.Name, ver)
-		writeWrapped(out, line, width, "    ")
-		shown++
-	}
-	if total > shown {
-		_, _ = fmt.Fprintln(out, styleDim.Render(fmt.Sprintf("  … +%d more package changes", total-shown)))
-	}
-	for _, line := range formatClosureMetrics(d, "  ") {
+	for _, line := range formatDiffLines(d, width) {
 		_, _ = fmt.Fprintln(out, line)
 	}
 }
 
-// formatNodeDiffSummary renders a compact dix/nh-style closure diff block for one host.
-func formatNodeDiffSummary(node string, d *protocol.ClosureDiff, width int) []string {
+// formatDiffLines renders indented package changes and closure metrics for one host.
+func formatDiffLines(d *protocol.ClosureDiff, width int) []string {
 	hasChanges := len(d.Updated) > 0 || len(d.Added) > 0 || len(d.Removed) > 0
 	hasMetrics := d.FromPaths > 0 || d.ToPaths > 0 || d.FromBytes > 0 || d.ToBytes > 0
 	if !hasChanges && !hasMetrics {
@@ -852,20 +797,19 @@ func formatNodeDiffSummary(node string, d *protocol.ClosureDiff, width int) []st
 
 	const maxItems = 12
 	var lines []string
-	lines = append(lines, styleNode.Render(node))
-
 	shown := 0
 	total := len(d.Updated) + len(d.Added) + len(d.Removed)
 	for _, u := range d.Updated {
 		if shown >= maxItems {
 			break
 		}
+		oldStyled, newStyled := formatVersionDiff(u.OldVersion, u.NewVersion)
 		line := fmt.Sprintf("  %s %s %s %s %s",
 			styleWarn.Render("~"),
 			u.Name,
-			styleErrDim.Render(u.OldVersion),
+			oldStyled,
 			styleDim.Render("→"),
-			styleOK.Render(u.NewVersion),
+			newStyled,
 		)
 		lines = append(lines, wrapLines(line, width, "    ")...)
 		shown++
@@ -899,6 +843,29 @@ func formatNodeDiffSummary(node string, d *protocol.ClosureDiff, width int) []st
 	}
 	lines = append(lines, formatClosureMetrics(d, "  ")...)
 	return lines
+}
+
+// formatVersionDiff highlights the shared prefix in dim and the changed suffix in red/green (like dix).
+func formatVersionDiff(oldVer, newVer string) (string, string) {
+	prefix := 0
+	limit := min(len(oldVer), len(newVer))
+	for prefix < limit && oldVer[prefix] == newVer[prefix] {
+		prefix++
+	}
+	// If only a tiny 1-char accidental match on short hashes, highlight the whole version.
+	if prefix < 2 {
+		prefix = 0
+	}
+	var oldOut, newOut string
+	if prefix > 0 {
+		shared := styleDim.Render(oldVer[:prefix])
+		oldOut = shared + styleErrDim.Render(oldVer[prefix:])
+		newOut = shared + styleOK.Render(newVer[prefix:])
+	} else {
+		oldOut = styleErrDim.Render(oldVer)
+		newOut = styleOK.Render(newVer)
+	}
+	return oldOut, newOut
 }
 
 func formatClosureMetrics(d *protocol.ClosureDiff, indent string) []string {
