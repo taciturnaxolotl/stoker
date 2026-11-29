@@ -306,7 +306,11 @@ func SplitStoreName(storePath string) (string, string) {
 	if len(base) <= 33 || base[32] != '-' {
 		return "", ""
 	}
-	rest := base[33:]
+	return splitNameVersion(base[33:])
+}
+
+// splitNameVersion splits "foo-bar-1.2.3" into ("foo-bar", "1.2.3").
+func splitNameVersion(rest string) (string, string) {
 	for i := 0; i < len(rest)-1; i++ {
 		if rest[i] == '-' && rest[i+1] >= '0' && rest[i+1] <= '9' {
 			return rest[:i], rest[i+1:]

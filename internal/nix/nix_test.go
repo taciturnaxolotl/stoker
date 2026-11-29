@@ -320,3 +320,39 @@ func TestResolveBinUsesCleanPath(t *testing.T) {
 		t.Fatalf("absolute paths must pass through, got %q", got)
 	}
 }
+
+func TestBuildTimesEstimateAndFailures(t *testing.T) {
+	path := t.TempDir() + "/build-times.json"
+	bt := LoadBuildTimes(path)
+	now := time.Unix(0, 0)
+	tr := NewLogTracker().WithBuildTimes(bt)
+	tr.now = func() time.Time { return now }
+	p := func(n string) string { return "/nix/store/" + strings.Repeat("0", 32) + "-" + n + ".drv" }
+
+	tr.ParseEvent(`@nix {"action":"start","id":1,"type":105,"fields":["` + p("stoker-638aff9") + `","",1,1]}`)
+	tr.ParseEvent(`@nix {"action":"start","id":2,"type":105,"fields":["` + p("boom-1.0") + `","",1,1]}`)
+	now = now.Add(12 * time.Second)
+	tr.ParseEvent(`@nix {"action":"stop","id":1}`)
+	tr.ParseEvent(`@nix {"action":"stop","id":2}`)
+	// Nix reports the failure after the activity stops.
+	tr.ParseEvent(`@nix {"action":"msg","level":0,"msg":"error: builder for '` + p("boom-1.0") + `' failed with exit code 3"}`)
+	tr.CommitTimes()
+	if err := bt.Save(); err != nil {
+		t.Fatal(err)
+	}
+
+	reloaded := LoadBuildTimes(path)
+	if got := reloaded.Estimate("boom-1.0"); got != 0 {
+		t.Fatalf("failed builds must not be recorded, got %v", got)
+	}
+	// A new version of the same package falls back to its pname history.
+	if got := reloaded.Estimate("stoker-bc45c6b"); got != 12*time.Second {
+		t.Fatalf("pname fallback estimate = %v, want 12s", got)
+	}
+
+	tr2 := NewLogTracker().WithBuildTimes(reloaded)
+	ev, _ := tr2.ParseEvent(`@nix {"action":"start","id":3,"type":105,"fields":["` + p("stoker-638aff9") + `","",1,1]}`)
+	if (*ev.Active)[0].EstimateMS != 12000 {
+		t.Fatalf("running build should carry its estimate: %+v", (*ev.Active)[0])
+	}
+}

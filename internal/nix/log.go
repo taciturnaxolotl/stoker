@@ -59,6 +59,9 @@ type LogTracker struct {
 	builtCnt int
 	lastEmit time.Time
 
+	times   *BuildTimes
+	stopped map[string]time.Duration // build durations pending CommitTimes
+
 	// Derivations announced in "these N derivations will be built:" blocks.
 	readDrv      func(string) ([]byte, error)
 	planned      []string
@@ -78,6 +81,7 @@ type activity struct {
 	kind      string
 	name      string
 	drv       string
+	estimate  time.Duration
 	phase     string
 	host      string
 	started   time.Time
@@ -87,6 +91,12 @@ type activity struct {
 
 func NewLogTracker() *LogTracker {
 	return &LogTracker{now: time.Now, acts: make(map[int64]*activity), readDrv: defaultReadDrv, plannedSet: map[string]bool{}}
+}
+
+// WithBuildTimes attaches build history for estimates and records durations into it.
+func (t *LogTracker) WithBuildTimes(bt *BuildTimes) *LogTracker {
+	t.times = bt
+	return t
 }
 
 func (t *LogTracker) BuiltCount() int { return t.builtCnt }
@@ -113,14 +123,15 @@ func (t *LogTracker) Active() []protocol.ActiveBuild {
 	out := make([]protocol.ActiveBuild, 0, len(running)+len(t.finished))
 	for _, a := range running {
 		out = append(out, protocol.ActiveBuild{
-			Kind:      a.kind,
-			Name:      a.name,
-			Drv:       a.drv,
-			Phase:     a.phase,
-			Host:      a.host,
-			ElapsedMS: now.Sub(a.started).Milliseconds(),
-			BytesDone: a.bytesDone,
-			BytesExp:  a.bytesExp,
+			Kind:       a.kind,
+			Name:       a.name,
+			Drv:        a.drv,
+			Phase:      a.phase,
+			Host:       a.host,
+			ElapsedMS:  now.Sub(a.started).Milliseconds(),
+			EstimateMS: a.estimate.Milliseconds(),
+			BytesDone:  a.bytesDone,
+			BytesExp:   a.bytesExp,
 		})
 	}
 	for _, f := range slices.Backward(t.finished) {
@@ -221,7 +232,7 @@ func (t *LogTracker) ParseEvent(line string) (BuildProgress, bool) {
 			t.copyPathsActID = ev.ID
 		case actBuild:
 			name := extractDrvName(ev.Fields, ev.Text)
-			t.acts[ev.ID] = &activity{kind: "build", name: name, drv: fieldString(ev.Fields, 0), host: fieldHost(ev.Fields, 1), started: t.now()}
+			t.acts[ev.ID] = &activity{kind: "build", name: name, drv: fieldString(ev.Fields, 0), host: fieldHost(ev.Fields, 1), started: t.now(), estimate: t.times.Estimate(name)}
 			t.builtCnt++
 			return t.update("building " + name)
 		case actCopyPath:
@@ -248,7 +259,13 @@ func (t *LogTracker) ParseEvent(line string) (BuildProgress, bool) {
 			break
 		}
 		delete(t.acts, ev.ID)
-		if a.kind != "build" {
+		if a.kind == "build" {
+			// Nix reports failures after stop, so durations wait for CommitTimes.
+			if t.stopped == nil {
+				t.stopped = map[string]time.Duration{}
+			}
+			t.stopped[a.name] = t.now().Sub(a.started)
+		} else {
 			t.fetchesFinished++
 		}
 		t.pushFinished(protocol.ActiveBuild{
@@ -331,8 +348,17 @@ func (t *LogTracker) pushFinished(f protocol.ActiveBuild) {
 	}
 }
 
+// CommitTimes records the durations of builds that finished without failing.
+func (t *LogTracker) CommitTimes() {
+	for name, d := range t.stopped {
+		t.times.Record(name, d)
+	}
+	clear(t.stopped)
+}
+
 func (t *LogTracker) markFailed(drv string) {
 	name := shortDrvLabel(drv)
+	delete(t.stopped, name)
 	for id, a := range t.acts {
 		if a.kind == "build" && (a.drv == drv || a.name == name) {
 			delete(t.acts, id)

@@ -193,8 +193,10 @@ type ActiveBuild struct {
 	Status string `json:"status,omitempty"` // "" running, "done", or "failed"
 	// ElapsedMS is the running time at snapshot, or the total duration once finished.
 	ElapsedMS int64 `json:"elapsed_ms,omitempty"`
-	BytesDone int64 `json:"bytes_done,omitempty"`
-	BytesExp  int64 `json:"bytes_expected,omitempty"`
+	// EstimateMS is the median of past builds of this derivation, if known.
+	EstimateMS int64 `json:"estimate_ms,omitempty"`
+	BytesDone  int64 `json:"bytes_done,omitempty"`
+	BytesExp   int64 `json:"bytes_expected,omitempty"`
 }
 
 // BuildGraph is the set of derivations a build will realise and how they

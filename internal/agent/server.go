@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"tangled.org/dunkirk.sh/stoker/internal/auth"
@@ -52,7 +55,9 @@ func NewServer(cfg *config.AgentConfig, opts ServerOptions) (*Server, error) {
 	}
 	nixRunner := opts.NixRunner
 	if nixRunner == nil {
-		nixRunner = nix.NewCLIRunner()
+		r := nix.NewCLIRunner()
+		r.BuildTimes = nix.LoadBuildTimes(filepath.Join(cfg.PersistDir, "build-times.json"))
+		nixRunner = r
 	}
 	selfBin := opts.SelfBin
 	if selfBin == "" {
@@ -162,7 +167,7 @@ func (s *Server) handleBuild(w http.ResponseWriter, r *http.Request) {
 
 	var flakeRef string
 	if req.DrvPath == "" {
-		emit(protocol.BuildEvent{Type: protocol.BuildEventLog, Line: fmt.Sprintf("fetching %s @ %s", req.RepoURL, req.Rev)})
+		emit(protocol.BuildEvent{Type: protocol.BuildEventLog, Line: fmt.Sprintf("fetching %s @ %.7s", strings.TrimSuffix(path.Base(req.RepoURL), ".git"), req.Rev)})
 		_, ref, err := s.repo.FetchURL(r.Context(), req.RepoURL, req.Rev)
 		if err != nil {
 			emit(protocol.BuildEvent{Type: protocol.BuildEventError, Error: err.Error()})

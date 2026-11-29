@@ -867,6 +867,9 @@ func formatActivity(a protocol.ActiveBuild, elapsed time.Duration) string {
 				b.WriteString(" " + styleBold.Render("("+a.Phase+")"))
 			}
 			b.WriteString(clock)
+			if a.EstimateMS > 0 && clock != "" {
+				b.WriteString(" (∅ " + formatClock(time.Duration(a.EstimateMS)*time.Millisecond) + ")")
+			}
 		case "failed":
 			b.WriteString(styleErr.Render(glyphWarn + " " + a.Name))
 			b.WriteString(host)

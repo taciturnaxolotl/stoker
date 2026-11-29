@@ -148,6 +148,8 @@ type Runner interface {
 type CLIRunner struct {
 	NixBin      string
 	NixStoreBin string
+	// BuildTimes, when set, feeds build estimates and records new durations.
+	BuildTimes *BuildTimes
 
 	// noJSONFormat is set once `nix path-info` rejects --json-format (Nix
 	// before 2.34, Lix), so later calls skip straight to bare --json.
@@ -329,7 +331,7 @@ func (r *CLIRunner) Build(ctx context.Context, flakeRef, flakeAttr, drvPath stri
 
 	var (
 		outLines []string
-		tracker  = NewLogTracker()
+		tracker  = NewLogTracker().WithBuildTimes(r.BuildTimes)
 		mu       sync.Mutex
 		wg       sync.WaitGroup
 	)
@@ -353,6 +355,8 @@ func (r *CLIRunner) Build(ctx context.Context, flakeRef, flakeAttr, drvPath stri
 	})
 
 	wg.Wait()
+	tracker.CommitTimes()
+	_ = r.BuildTimes.Save()
 	builtDrvs := tracker.BuiltCount()
 	if err := cmd.Wait(); err != nil {
 		return "", builtDrvs, fmt.Errorf("nix build failed: %w", err)
