@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/sync/errgroup"
 
@@ -147,6 +148,10 @@ type Runner interface {
 type CLIRunner struct {
 	NixBin      string
 	NixStoreBin string
+
+	// noJSONFormat is set once `nix path-info` rejects --json-format (Nix
+	// before 2.34, Lix), so later calls skip straight to bare --json.
+	noJSONFormat atomic.Bool
 }
 
 func NewCLIRunner() *CLIRunner {
@@ -453,12 +458,31 @@ func (r *CLIRunner) ClosureDiff(ctx context.Context, fromPath, toPath string) (*
 }
 
 func (r *CLIRunner) closureInfo(ctx context.Context, storePath string) ([]PathInfo, error) {
-	cmd := r.nixCmd(ctx, "path-info", "-r", "-s", "--json", storePath)
+	// Newer Nix deprecates bare --json for path-info and will make it an error;
+	// format 1 is the layout we already parse.
+	if !r.noJSONFormat.Load() {
+		out, stderr, err := r.pathInfo(ctx, storePath, "--json-format", "1")
+		if err == nil {
+			return ParsePathInfoJSON(out)
+		}
+		if !strings.Contains(stderr, "--json-format") {
+			return nil, fmt.Errorf("nix path-info -r -s --json %s: %w: %s", storePath, err, stderr)
+		}
+		r.noJSONFormat.Store(true)
+	}
+	out, stderr, err := r.pathInfo(ctx, storePath)
+	if err != nil {
+		return nil, fmt.Errorf("nix path-info -r -s --json %s: %w: %s", storePath, err, stderr)
+	}
+	return ParsePathInfoJSON(out)
+}
+
+func (r *CLIRunner) pathInfo(ctx context.Context, storePath string, extra ...string) ([]byte, string, error) {
+	args := append([]string{"path-info", "-r", "-s", "--json"}, extra...)
+	cmd := r.nixCmd(ctx, append(args, storePath)...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("nix path-info -r -s --json %s: %w: %s", storePath, err, strings.TrimSpace(stderr.String()))
-	}
-	return ParsePathInfoJSON(stdout.Bytes())
+	err := cmd.Run()
+	return stdout.Bytes(), strings.TrimSpace(stderr.String()), err
 }
