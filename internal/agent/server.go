@@ -17,6 +17,7 @@ import (
 // Server serves the stoker agent HTTP API.
 type Server struct {
 	cfg       *config.AgentConfig
+	version   string
 	authz     *auth.Authorizer
 	state     *StateStore
 	plat      Platform
@@ -27,6 +28,7 @@ type Server struct {
 }
 
 type ServerOptions struct {
+	Version   string
 	Platform  Platform
 	NixRunner nix.Runner
 	WhoIs     auth.WhoIsClient
@@ -69,6 +71,7 @@ func NewServer(cfg *config.AgentConfig, opts ServerOptions) (*Server, error) {
 	}
 	return &Server{
 		cfg:       cfg,
+		version:   opts.Version,
 		authz:     authz,
 		state:     state,
 		plat:      plat,
@@ -82,7 +85,7 @@ func NewServer(cfg *config.AgentConfig, opts ServerOptions) (*Server, error) {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
-		protocol.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		protocol.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok", "version": s.version})
 	})
 	mux.Handle("GET /status", s.authz.WrapFunc(auth.AccessRead, s.handleStatus))
 	mux.Handle("POST /build", s.authz.WrapFunc(auth.AccessWrite, s.handleBuild))

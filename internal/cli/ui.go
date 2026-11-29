@@ -341,18 +341,27 @@ func (u *deployUI) renderFrameLocked(scrollLines []string, final bool) {
 			if u.hasLogs {
 				footer = append(footer, styleDim.Render("---"))
 			}
+			nameW := 0
+			for _, name := range u.order {
+				nameW = max(nameW, len(name))
+			}
+			prevHadDiff := false
 			for i, name := range u.order {
-				if i > 0 {
+				np := u.nodes[name]
+				var diffLines []string
+				if np.status == "ok" && np.diff != nil {
+					diffLines = formatDiffLines(np.diff, width, "")
+				}
+				hasDiff := len(diffLines) > 0
+				if i > 0 && (hasDiff || prevHadDiff) {
 					footer = append(footer, styleDim.Render("---"))
 				}
-				np := u.nodes[name]
-				footer = append(footer, fitSingleLine(u.formatNodeFinalHeader(np), width))
-				if np.status == "ok" && np.diff != nil {
-					if diffLines := formatDiffLines(np.diff, width, ""); len(diffLines) > 0 {
-						footer = append(footer, "")
-						footer = append(footer, diffLines...)
-					}
+				footer = append(footer, fitSingleLine(u.formatNodeFinalHeader(np, nameW, hasDiff), width))
+				if hasDiff {
+					footer = append(footer, "")
+					footer = append(footer, diffLines...)
 				}
+				prevHadDiff = hasDiff
 			}
 			if summary := u.formatFinalSummaryLocked(); summary != "" {
 				footer = append(footer, styleDim.Render("---"))
@@ -488,14 +497,17 @@ func formatBuildSummary(s string) string {
 }
 
 func (u *deployUI) formatFinalSummaryLocked() string {
-	var deployed, unchanged, dryRun, failed int
+	var deployed, unchanged, dryRun, canceled, failed int
 	for _, name := range u.order {
-		switch u.nodes[name].status {
-		case "ok":
+		np := u.nodes[name]
+		switch {
+		case !np.finished:
+			canceled++
+		case np.status == "ok":
 			deployed++
-		case "skipped":
+		case np.status == "skipped":
 			unchanged++
-		case "dry_run":
+		case np.status == "dry_run":
 			dryRun++
 		default:
 			failed++
@@ -511,6 +523,9 @@ func (u *deployUI) formatFinalSummaryLocked() string {
 	}
 	if unchanged > 0 {
 		parts = append(parts, styleDim.Render(fmt.Sprintf("%d unchanged", unchanged)))
+	}
+	if canceled > 0 {
+		parts = append(parts, styleWarn.Render(fmt.Sprintf("%d canceled", canceled)))
 	}
 	if failed > 0 {
 		parts = append(parts, styleErr.Render(fmt.Sprintf("%d failed", failed)))
@@ -530,14 +545,16 @@ func (u *deployUI) formatFinalSummaryLocked() string {
 	return strings.Join(parts, "  ") + "  " + styleDim.Render(dur)
 }
 
-func (u *deployUI) formatNodeFinalHeader(np *nodeProgress) string {
+func (u *deployUI) formatNodeFinalHeader(np *nodeProgress, nameW int, hasDiff bool) string {
 	var state string
-	switch np.status {
-	case "ok":
+	switch {
+	case !np.finished:
+		state = styleWarn.Render("canceled")
+	case np.status == "ok":
 		state = styleOK.Render("done")
-	case "skipped":
+	case np.status == "skipped":
 		state = styleDim.Render("unchanged")
-	case "dry_run":
+	case np.status == "dry_run":
 		state = styleWarn.Render("dry-run")
 	default:
 		state = styleErr.Render(firstNonEmpty(np.status, "failed"))
@@ -546,7 +563,11 @@ func (u *deployUI) formatNodeFinalHeader(np *nodeProgress) string {
 	if np.durationMS > 0 {
 		dur = "  " + styleDim.Render(formatDuration(np.durationMS))
 	}
-	return fmt.Sprintf("%s  %s%s", styleNode.Render(np.name), state, dur)
+	name := np.name
+	if !hasDiff {
+		name = fmt.Sprintf("%-*s", nameW, np.name)
+	}
+	return fmt.Sprintf("%s  %s%s", styleNode.Render(name), state, dur)
 }
 
 func formatDiffCounts(d *protocol.ClosureDiff) string {

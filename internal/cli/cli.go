@@ -370,14 +370,14 @@ func newCoordinatorCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			srv, err := coordinator.NewServer(cfg, coordinator.ServerOptions{})
+			srv, err := coordinator.NewServer(cfg, coordinator.ServerOptions{Version: Version})
 			if err != nil {
 				return err
 			}
 			runCtx, cancel := context.WithCancel(cmd.Context())
 			defer cancel()
 			if watchPath := os.Getenv("STOKER_RESTART_WATCH_FILE"); watchPath != "" {
-				startSelfUpgradeWatch(runCtx, watchPath, 2*time.Second, srv.IsBusy, func() {
+				startSelfUpgradeWatch(runCtx, watchPath, 2*time.Second, srv.IsBusy, cmd.ErrOrStderr(), func() {
 					fmt.Fprintf(cmd.ErrOrStderr(), "[stoker-coordinator] %s changed and no deploys are active; exiting for systemd restart\n", watchPath)
 					cancel()
 				})
@@ -401,7 +401,7 @@ func newAgentCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			srv, err := agent.NewServer(cfg, agent.ServerOptions{})
+			srv, err := agent.NewServer(cfg, agent.ServerOptions{Version: Version})
 			if err != nil {
 				return err
 			}
@@ -540,10 +540,16 @@ func writePrettyJSON(w io.Writer, v any) error {
 
 // startSelfUpgradeWatch snapshots path's resolved symlink target synchronously,
 // then polls in the background and invokes onRestart once it changes and isBusy() is false.
-func startSelfUpgradeWatch(ctx context.Context, path string, interval time.Duration, isBusy func() bool, onRestart func()) {
+func startSelfUpgradeWatch(ctx context.Context, path string, interval time.Duration, isBusy func() bool, logOut io.Writer, onRestart func()) {
 	initial, err := filepath.EvalSymlinks(path)
 	if err != nil || initial == "" {
+		if logOut != nil {
+			fmt.Fprintf(logOut, "[stoker-coordinator] self-upgrade watch disabled for %s: %v\n", path, err)
+		}
 		return
+	}
+	if logOut != nil {
+		fmt.Fprintf(logOut, "[stoker-coordinator] watching %s -> %s\n", path, initial)
 	}
 	go func() {
 		ticker := time.NewTicker(interval)

@@ -145,9 +145,7 @@ func TestWatchSelfUpgradeWaitsUntilIdle(t *testing.T) {
 	busy.Store(true)
 	restarted := make(chan struct{}, 1)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	startSelfUpgradeWatch(ctx, link, 15*time.Millisecond, busy.Load, func() {
+	startSelfUpgradeWatch(t.Context(), link, 15*time.Millisecond, busy.Load, nil, func() {
 		restarted <- struct{}{}
 	})
 

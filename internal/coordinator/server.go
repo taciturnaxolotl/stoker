@@ -27,6 +27,7 @@ type RepoFetcher interface {
 // Server serves the stoker coordinator HTTP API and orchestrates fleet deploys.
 type Server struct {
 	cfg          *config.CoordinatorConfig
+	version      string
 	authz        *auth.Authorizer
 	repo         RepoFetcher
 	nixRunner    nix.Runner
@@ -42,6 +43,7 @@ type Server struct {
 }
 
 type ServerOptions struct {
+	Version      string
 	Repo         RepoFetcher
 	NixRunner    nix.Runner
 	AgentClient  *AgentClient
@@ -81,6 +83,7 @@ func NewServer(cfg *config.CoordinatorConfig, opts ServerOptions) (*Server, erro
 	history := NewHistoryStore(filepath.Join(cfg.StateDir, "history.jsonl"), cfg.HistoryLimit)
 	return &Server{
 		cfg:          cfg,
+		version:      opts.Version,
 		authz:        authz,
 		repo:         repo,
 		nixRunner:    nixRunner,
@@ -95,7 +98,7 @@ func NewServer(cfg *config.CoordinatorConfig, opts ServerOptions) (*Server, erro
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
-		protocol.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		protocol.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok", "version": s.version})
 	})
 	mux.Handle("GET /status", s.authz.WrapFunc(auth.AccessRead, s.handleStatus))
 	mux.Handle("GET /history", s.authz.WrapFunc(auth.AccessRead, s.handleHistory))
