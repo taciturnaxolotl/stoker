@@ -130,8 +130,9 @@ func TestLogTrackerInternalJSON(t *testing.T) {
 		t.Fatalf("setPhase: %+v", a)
 	}
 
-	if _, ok := tr.ParseEvent(`@nix {"action":"result","id":10,"type":101,"fields":["noisy compiler output"]}`); ok {
-		t.Fatalf("expected raw build log line to be suppressed")
+	ev, ok = tr.ParseEvent(`@nix {"action":"result","id":10,"type":101,"fields":["compiling main.go"]}`)
+	if !ok || ev.Log == nil || ev.Log.Name != "stoker" || ev.Log.Line != "compiling main.go" {
+		t.Fatalf("build output should be forwarded with its package name: ok=%v log=%+v", ok, ev.Log)
 	}
 
 	// Substitution: CopyPath (100) from a cache into the local store, with byte progress.

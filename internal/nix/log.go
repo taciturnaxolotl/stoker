@@ -21,9 +21,10 @@ const (
 	actBuild      = 105
 	actSubstitute = 108
 
-	resBuildLogLine = 101
-	resSetPhase     = 104
-	resProgress     = 105
+	resBuildLogLine     = 101
+	resPostBuildLogLine = 107
+	resSetPhase         = 104
+	resProgress         = 105
 )
 
 // recentFinished caps how many finished builds/transfers ride along in each snapshot.
@@ -48,6 +49,7 @@ type BuildProgress struct {
 	Active *[]protocol.ActiveBuild
 	Stats  *protocol.BuildStats
 	Graph  *protocol.BuildGraph
+	Log    *protocol.BuildLog
 }
 
 // LogTracker turns `nix --log-format internal-json` stderr lines into nom-style
@@ -304,8 +306,12 @@ func (t *LogTracker) ParseEvent(line string) (BuildProgress, bool) {
 					return t.update("")
 				}
 			}
-		case resBuildLogLine:
-			return BuildProgress{}, false
+		case resBuildLogLine, resPostBuildLogLine:
+			if a, ok := t.acts[ev.ID]; ok {
+				if line := strings.TrimRight(fieldString(ev.Fields, 0), " \t\r"); line != "" {
+					return BuildProgress{Log: &protocol.BuildLog{Name: logName(a.name), Line: line}}, true
+				}
+			}
 		}
 
 	case "msg":
@@ -477,4 +483,12 @@ func shortDrvLabel(p string) string {
 		base = base[33:]
 	}
 	return strings.TrimSuffix(base, ".drv")
+}
+
+// logName is the prefix nom puts on build output: the package name without its version.
+func logName(name string) string {
+	if pname, _ := splitNameVersion(name); pname != "" {
+		return pname
+	}
+	return name
 }

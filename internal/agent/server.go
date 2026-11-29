@@ -177,7 +177,7 @@ func (s *Server) handleBuild(w http.ResponseWriter, r *http.Request) {
 	}
 
 	outPath, builtDrvs, err := s.nixRunner.Build(r.Context(), flakeRef, req.FlakeAttr, req.DrvPath, func(ev nix.BuildProgress) {
-		emit(protocol.BuildEvent{Type: protocol.BuildEventLog, Line: ev.Line, Active: ev.Active, BuildStats: ev.Stats, Graph: ev.Graph})
+		emit(protocol.BuildEvent{Type: protocol.BuildEventLog, Line: ev.Line, Active: ev.Active, BuildStats: ev.Stats, Graph: ev.Graph, Log: ev.Log})
 	})
 	if err != nil {
 		emit(protocol.BuildEvent{Type: protocol.BuildEventError, Error: err.Error()})

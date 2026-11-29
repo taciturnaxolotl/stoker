@@ -199,6 +199,12 @@ type ActiveBuild struct {
 	BytesExp   int64 `json:"bytes_expected,omitempty"`
 }
 
+// BuildLog is one line of a derivation's build output.
+type BuildLog struct {
+	Name string `json:"name"`
+	Line string `json:"line"`
+}
+
 // BuildGraph is the set of derivations a build will realise and how they
 // depend on each other, read from the .drv files on the building host.
 type BuildGraph struct {
@@ -235,6 +241,7 @@ type Event struct {
 	Active     *[]ActiveBuild `json:"active,omitempty"`
 	BuildStats *BuildStats    `json:"build_stats,omitempty"`
 	Graph      *BuildGraph    `json:"graph,omitempty"`
+	Log        *BuildLog      `json:"log,omitempty"`
 	Error      string         `json:"error,omitempty"`
 }
 
@@ -285,6 +292,7 @@ type BuildEvent struct {
 	Active     *[]ActiveBuild `json:"active,omitempty"`
 	BuildStats *BuildStats    `json:"build_stats,omitempty"`
 	Graph      *BuildGraph    `json:"graph,omitempty"`
+	Log        *BuildLog      `json:"log,omitempty"`
 	OutPath    string         `json:"out_path,omitempty"`
 	DrvPath    string         `json:"drv_path,omitempty"`
 	BuiltDrvs  int            `json:"built_drvs,omitempty"`
