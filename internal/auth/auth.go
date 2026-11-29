@@ -133,7 +133,7 @@ func (a *Authorizer) authenticateTailscale(r *http.Request, level AccessLevel) (
 
 	who, err := a.whoIs.WhoIs(ctx, r.RemoteAddr)
 	if err != nil {
-		return Identity{}, fmt.Errorf("%w: tailscale WhoIs failed: %v", ErrForbidden, err)
+		return Identity{}, fmt.Errorf("%w: tailscale WhoIs failed: %w", ErrForbidden, err)
 	}
 	if who == nil || who.Node == nil {
 		return Identity{}, fmt.Errorf("%w: tailscale WhoIs returned no peer", ErrForbidden)
@@ -249,7 +249,7 @@ func DiscoverTailscaleAddrs(ctx context.Context, lc *local.Client) ([]netip.Addr
 		}
 		select {
 		case <-ctx.Done():
-			return nil, fmt.Errorf("discover tailscale IPs: %w (last error: %v)", ctx.Err(), lastErr)
+			return nil, fmt.Errorf("discover tailscale IPs: %w (last error: %w)", ctx.Err(), lastErr)
 		case <-time.After(backoff):
 			if backoff < 3*time.Second {
 				backoff *= 2

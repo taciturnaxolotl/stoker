@@ -1149,48 +1149,6 @@ func formatBuildSummary(s string) string {
 	return cleaned
 }
 
-func renderEventLine(out io.Writer, ev protocol.Event) {
-	ts := styleDim.Render(ev.Timestamp.Local().Format("15:04:05"))
-
-	target := styleDim.Render(fmt.Sprintf("%-14s", "coordinator"))
-	if ev.Node != "" {
-		target = styleNode.Render(fmt.Sprintf("%-14s", ev.Node))
-	}
-
-	phase := stylePhase.Render(fmt.Sprintf("%-8s", string(ev.Phase)))
-
-	dur := ""
-	if ev.DurationMS > 0 {
-		dur = styleDim.Render(" (" + formatDuration(ev.DurationMS) + ")")
-	}
-
-	if ev.Error != "" {
-		_, _ = fmt.Fprintf(out, "%s %s %s %s%s\n", ts, target, phase, styleErr.Render("ERROR: "+cleanError(ev.Error)), dur)
-		return
-	}
-
-	msg := ev.Msg
-	switch ev.Status {
-	case "ok":
-		msg = styleOK.Render("✓ " + firstNonEmpty(msg, "ok"))
-	case "skipped":
-		msg = styleDim.Render("· " + firstNonEmpty(msg, "skipped"))
-	case "dry_run":
-		msg = styleWarn.Render("○ " + firstNonEmpty(msg, "dry-run"))
-	case "failed", "rolled_back":
-		msg = styleErr.Render("✗ " + firstNonEmpty(msg, ev.Status))
-	case "":
-	default:
-		if msg != "" {
-			msg = styleWarn.Render(ev.Status + ": " + msg)
-		} else {
-			msg = styleWarn.Render(ev.Status)
-		}
-	}
-
-	_, _ = fmt.Fprintf(out, "%s %s %s %s%s\n", ts, target, phase, msg, dur)
-}
-
 // --- Aligned compact views (zero horizontal overflow) ---
 
 func renderStatus(rawOut io.Writer, resp *protocol.FleetStatusResponse) {

@@ -172,7 +172,7 @@ func TestWatchSelfUpgradeWaitsUntilIdle(t *testing.T) {
 }
 
 func TestDixRows(t *testing.T) {
-	strip := func(s string) string { return ansi.Strip(s) }
+	strip := ansi.Strip
 	d := &protocol.ClosureDiff{
 		Updated: []protocol.PackageChange{
 			{Name: "linux-firmware", Status: "upgraded", Selection: "unselected", SizeDelta: 9900,
@@ -202,9 +202,9 @@ func TestDixRows(t *testing.T) {
 
 func TestActivityRows(t *testing.T) {
 	cases := map[string]protocol.ActiveBuild{
-		"⏵ stoker-1 on beef (buildPhase) ⏱ 12s": {Kind: "build", Name: "stoker-1", Host: "beef", Phase: "buildPhase"},
+		"⏵ stoker-1 on beef (buildPhase) ⏱ 12s":                    {Kind: "build", Name: "stoker-1", Host: "beef", Phase: "buildPhase"},
 		"↓ ⏵ foo-1.2 from cache.nixos.org 1.00 MiB/2.00 MiB ⏱ 12s": {Kind: "fetch", Name: "foo-1.2", Host: "cache.nixos.org", BytesDone: 1 << 20, BytesExp: 2 << 20},
-		"⚠ bar-1 failed after ⏱ 12s in checkPhase": {Kind: "build", Name: "bar-1", Status: "failed", Phase: "checkPhase"},
+		"⚠ bar-1 failed after ⏱ 12s in checkPhase":                 {Kind: "build", Name: "bar-1", Status: "failed", Phase: "checkPhase"},
 	}
 	for want, a := range cases {
 		if got := ansi.Strip(formatActivity(a, 12*time.Second)); got != want {
@@ -240,7 +240,7 @@ func TestPlainDeployUIForCI(t *testing.T) {
 		{Node: "prattle", Phase: protocol.PhaseBuild, Status: "ok", Msg: "built 1 derivations -> birh7mcjmqblqli2i1hlg1h3fm163rar-nixos-system-prattle"},
 		{Node: "prattle", Phase: protocol.PhaseActivate, Msg: "starting detached activation"},
 		{Node: "prattle", Phase: protocol.PhaseConfirm, Status: "ok", DurationMS: 49800, Diff: &protocol.ClosureDiff{
-			Updated: []protocol.PackageChange{{Name: "stoker", Status: "changed", Selection: "selected", Versions: []protocol.VersionDiff{{Old: "5b3262a", New: "9f65a6d", OldCount: 1, NewCount: 1}}}},
+			Updated:   []protocol.PackageChange{{Name: "stoker", Status: "changed", Selection: "selected", Versions: []protocol.VersionDiff{{Old: "5b3262a", New: "9f65a6d", OldCount: 1, NewCount: 1}}}},
 			FromPaths: 10, ToPaths: 11, AddedPaths: 2, RemovedPaths: 1,
 		}},
 		{Phase: protocol.PhaseDone, Status: "ok", Msg: "deploy complete"},

@@ -27,24 +27,12 @@ const (
 	drvNew   = "/nix/store/2123456789abcdfghijklmnpqrsvwxyz-nixos-system-new-2.drv"
 )
 
-type fakeRepo struct {
-	sha      string
-	flakeRef string
-}
-
-func (f fakeRepo) FetchAndResolve(_ context.Context, _ string) (string, string, error) {
-	return f.sha, f.flakeRef, nil
-}
-func (f fakeRepo) ReadFileAt(_ context.Context, _, _ string) ([]byte, error) {
-	return nil, nil
-}
-
 type fakeNix struct {
-	evalOut      string
-	dryRunDrvs   []string
-	pushCalled   bool
-	pushMu       sync.Mutex
-	diff         *protocol.ClosureDiff
+	evalOut    string
+	dryRunDrvs []string
+	pushCalled bool
+	pushMu     sync.Mutex
+	diff       *protocol.ClosureDiff
 }
 
 func (f *fakeNix) EvalToplevel(context.Context, string, string) (nix.EvalResult, error) {

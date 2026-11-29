@@ -283,14 +283,14 @@ func (s *Server) handleActivate(w http.ResponseWriter, r *http.Request) {
 			"--state-dir", s.cfg.StateDir,
 			"--persist-dir", s.cfg.PersistDir,
 			"--platform", s.cfg.Platform,
-			"--activation-timeout", s.cfg.ActivationTimeout.Duration.String(),
+			"--activation-timeout", s.cfg.ActivationTimeout.String(),
 			"--self-bin", s.selfBin,
 		}
 		pid, err := s.plat.SpawnDetached(r.Context(), unitName, s.selfBin, args, logFile)
 		if err != nil {
 			_ = s.state.RemovePending()
 			spawnErr = err
-			return nil
+			return nil //nolint:nilerr // reported via spawnErr after the lock is released
 		}
 		if pid > 0 {
 			pending.ActivatorPID = pid

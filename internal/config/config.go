@@ -184,22 +184,22 @@ func (n *NodeConfig) Budget() int {
 
 // CoordinatorConfig is loaded from /etc/stoker/coordinator.toml (or --config).
 type CoordinatorConfig struct {
-	ListenAddr        string                `toml:"listen_addr"`
-	ListenPort        int                   `toml:"listen_port"`
-	RepoURL           string                `toml:"repo_url"`
-	DefaultBranch     string                `toml:"default_branch"`
-	AllowedBranches   []string              `toml:"allowed_branches"`
+	ListenAddr            string                `toml:"listen_addr"`
+	ListenPort            int                   `toml:"listen_port"`
+	RepoURL               string                `toml:"repo_url"`
+	DefaultBranch         string                `toml:"default_branch"`
+	AllowedBranches       []string              `toml:"allowed_branches"`
 	Workdir               string                `toml:"workdir"`
 	StateDir              string                `toml:"state_dir"`
 	PushCacheOnLocalBuild bool                  `toml:"push_cache_on_local_build"`
 	EvalConcurrency       int                   `toml:"eval_concurrency"`
-	DeployConcurrency int                   `toml:"deploy_concurrency"`
-	HistoryLimit      int                   `toml:"history_limit"`
-	NodesFile         string                `toml:"nodes_file"`
-	AgentToken        string                `toml:"agent_token"`
-	AgentTokenFile    string                `toml:"agent_token_file"`
-	Auth              AuthConfig            `toml:"auth"`
-	Nodes             map[string]NodeConfig `toml:"nodes"`
+	DeployConcurrency     int                   `toml:"deploy_concurrency"`
+	HistoryLimit          int                   `toml:"history_limit"`
+	NodesFile             string                `toml:"nodes_file"`
+	AgentToken            string                `toml:"agent_token"`
+	AgentTokenFile        string                `toml:"agent_token_file"`
+	Auth                  AuthConfig            `toml:"auth"`
+	Nodes                 map[string]NodeConfig `toml:"nodes"`
 }
 
 func LoadCoordinatorConfig(path string) (*CoordinatorConfig, error) {

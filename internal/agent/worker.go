@@ -233,7 +233,7 @@ func finishRollback(state *StateStore, plat Platform, pending *protocol.PendingS
 		return state.FinishPending(pending, finalStatus, errMsg)
 	})
 	if rbErr != nil {
-		return fmt.Errorf("%w; rollback failed: %v", cause, rbErr)
+		return fmt.Errorf("%w; rollback failed: %w", cause, rbErr)
 	}
 	return cause
 }

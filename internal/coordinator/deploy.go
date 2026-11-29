@@ -264,7 +264,7 @@ func (s *Server) waitForAwaitingConfirm(ctx context.Context, node config.NodeCon
 		}
 
 		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("timed out waiting for activation %s on %s (last error: %v)", deployID, node.Name, lastErr)
+			return nil, fmt.Errorf("timed out waiting for activation %s on %s (last error: %v)", deployID, node.Name, lastErr) //nolint:errorlint // lastErr may be nil; it is context, not the cause
 		}
 		select {
 		case <-ctx.Done():

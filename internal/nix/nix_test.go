@@ -3,6 +3,7 @@ package nix
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -66,7 +67,7 @@ these 2 paths will be fetched (12.00 MiB download):
 		t.Fatalf("budget=0 must force offload when derivations need building")
 	}
 
-	heavy := append(drvs, "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-rustc-1.85.0.drv")
+	heavy := slices.Concat(drvs, []string{"/nix/store/0123456789abcdfghijklmnpqrsvwxyz-rustc-1.85.0.drv"})
 	if ok, _ := IsLightBuild(heavy, 25); ok {
 		t.Fatalf("expected heavy derivation to trigger offload")
 	}
