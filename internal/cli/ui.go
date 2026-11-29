@@ -511,20 +511,8 @@ func (u *deployUI) formatFinalSummaryLocked() string {
 		dur = fmt.Sprintf("%.1fs", elapsed.Seconds())
 	}
 
-	var icon string
-	switch {
-	case failed > 0:
-		icon = styleErr.Render("✗")
-	case deployed > 0:
-		icon = styleOK.Render("✓")
-	case dryRun > 0:
-		icon = styleWarn.Render("○")
-	default:
-		icon = styleDim.Render("·")
-	}
-
 	sep := styleDim.Render(" · ")
-	return fmt.Sprintf("%s %s%s%s", icon, strings.Join(parts, sep), sep, styleDim.Render(dur))
+	return strings.Join(parts, sep) + sep + styleDim.Render(dur)
 }
 
 func formatDiffCounts(d *protocol.ClosureDiff) string {
