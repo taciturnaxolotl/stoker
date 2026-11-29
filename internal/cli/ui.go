@@ -775,7 +775,7 @@ func renderPackageDiff(out io.Writer, d *protocol.ClosureDiff, width int) {
 	}
 }
 
-// formatDiffLines renders indented package changes and closure metrics for one host.
+// formatDiffLines renders dix-style indented package changes and closure metrics for one host.
 func formatDiffLines(d *protocol.ClosureDiff, width int) []string {
 	hasChanges := len(d.Updated) > 0 || len(d.Added) > 0 || len(d.Removed) > 0
 	hasMetrics := d.FromPaths > 0 || d.ToPaths > 0 || d.FromBytes > 0 || d.ToBytes > 0
@@ -787,73 +787,76 @@ func formatDiffLines(d *protocol.ClosureDiff, width int) []string {
 	var lines []string
 	shown := 0
 	total := len(d.Updated) + len(d.Added) + len(d.Removed)
-	for _, u := range d.Updated {
-		if shown >= maxItems {
-			break
+
+	if len(d.Updated) > 0 {
+		lines = append(lines, "  "+styleBold.Render("CHANGED"))
+		tag := fmt.Sprintf("[%s*]", styleWarn.Render("C"))
+		for _, u := range d.Updated {
+			if shown >= maxItems {
+				break
+			}
+			oldStyled, newStyled := formatVersionDiff(u.OldVersion, u.NewVersion)
+			line := fmt.Sprintf("  %s %s %s → %s", tag, styleBold.Render(u.Name), oldStyled, newStyled)
+			lines = append(lines, wrapLines(line, width, "      ")...)
+			shown++
 		}
-		oldStyled, newStyled := formatVersionDiff(u.OldVersion, u.NewVersion)
-		line := fmt.Sprintf("  %s %s %s %s %s",
-			styleWarn.Render("~"),
-			u.Name,
-			oldStyled,
-			styleDim.Render("→"),
-			newStyled,
-		)
-		lines = append(lines, wrapLines(line, width, "    ")...)
-		shown++
 	}
-	for _, a := range d.Added {
-		if shown >= maxItems {
-			break
+	if len(d.Added) > 0 && shown < maxItems {
+		lines = append(lines, "  "+styleBold.Render("ADDED"))
+		tag := fmt.Sprintf("[%s*]", styleOK.Render("A"))
+		for _, a := range d.Added {
+			if shown >= maxItems {
+				break
+			}
+			ver := ""
+			if a.NewVersion != "" {
+				ver = " " + styleOK.Render(a.NewVersion)
+			}
+			line := fmt.Sprintf("  %s %s%s", tag, styleBold.Render(a.Name), ver)
+			lines = append(lines, wrapLines(line, width, "      ")...)
+			shown++
 		}
-		ver := ""
-		if a.NewVersion != "" {
-			ver = " " + styleOK.Render(a.NewVersion)
-		}
-		line := fmt.Sprintf("  %s %s%s", styleOK.Render("+"), a.Name, ver)
-		lines = append(lines, wrapLines(line, width, "    ")...)
-		shown++
 	}
-	for _, r := range d.Removed {
-		if shown >= maxItems {
-			break
+	if len(d.Removed) > 0 && shown < maxItems {
+		lines = append(lines, "  "+styleBold.Render("REMOVED"))
+		tag := fmt.Sprintf("[%s*]", styleErrDim.Render("R"))
+		for _, r := range d.Removed {
+			if shown >= maxItems {
+				break
+			}
+			ver := ""
+			if r.OldVersion != "" {
+				ver = " " + styleErrDim.Render(r.OldVersion)
+			}
+			line := fmt.Sprintf("  %s %s%s", tag, styleBold.Render(r.Name), ver)
+			lines = append(lines, wrapLines(line, width, "      ")...)
+			shown++
 		}
-		ver := ""
-		if r.OldVersion != "" {
-			ver = " " + styleErrDim.Render(r.OldVersion)
-		}
-		line := fmt.Sprintf("  %s %s%s", styleErrDim.Render("-"), r.Name, ver)
-		lines = append(lines, wrapLines(line, width, "    ")...)
-		shown++
 	}
 	if total > shown {
 		lines = append(lines, styleDim.Render(fmt.Sprintf("  … +%d more package changes", total-shown)))
 	}
-	lines = append(lines, formatClosureMetrics(d, "  ")...)
+	if metrics := formatClosureMetrics(d, "  "); len(metrics) > 0 {
+		if len(lines) > 0 {
+			lines = append(lines, "")
+		}
+		lines = append(lines, metrics...)
+	}
 	return lines
 }
 
-// formatVersionDiff highlights the shared prefix in dim and the changed suffix in red/green (like dix).
+// formatVersionDiff highlights any shared prefix in yellow and the changed suffix in red/green (like dix).
 func formatVersionDiff(oldVer, newVer string) (string, string) {
 	prefix := 0
 	limit := min(len(oldVer), len(newVer))
 	for prefix < limit && oldVer[prefix] == newVer[prefix] {
 		prefix++
 	}
-	// If only a tiny 1-char accidental match on short hashes, highlight the whole version.
-	if prefix < 2 {
-		prefix = 0
-	}
-	var oldOut, newOut string
 	if prefix > 0 {
-		shared := styleDim.Render(oldVer[:prefix])
-		oldOut = shared + styleErrDim.Render(oldVer[prefix:])
-		newOut = shared + styleOK.Render(newVer[prefix:])
-	} else {
-		oldOut = styleErrDim.Render(oldVer)
-		newOut = styleOK.Render(newVer)
+		shared := styleWarn.Render(oldVer[:prefix])
+		return shared + styleErrDim.Render(oldVer[prefix:]), shared + styleOK.Render(newVer[prefix:])
 	}
-	return oldOut, newOut
+	return styleErrDim.Render(oldVer), styleOK.Render(newVer)
 }
 
 func formatClosureMetrics(d *protocol.ClosureDiff, indent string) []string {
@@ -866,31 +869,26 @@ func formatClosureMetrics(d *protocol.ClosureDiff, indent string) []string {
 				styleErrDim.Render(fmt.Sprintf("-%d", d.RemovedPaths)),
 			)
 		}
-		lines = append(lines, fmt.Sprintf("%s%s %s %s %s%s",
+		lines = append(lines, fmt.Sprintf("%sPATHS: %s → %s%s",
 			indent,
-			styleDim.Render("PATHS:"),
 			styleErrDim.Render(fmt.Sprintf("%d", d.FromPaths)),
-			styleDim.Render("→"),
 			styleOK.Render(fmt.Sprintf("%d", d.ToPaths)),
 			delta,
 		))
 	}
 	if d.FromBytes > 0 || d.ToBytes > 0 {
-		lines = append(lines, fmt.Sprintf("%s%s  %s %s %s",
+		lines = append(lines, fmt.Sprintf("%sSIZE: %s → %s",
 			indent,
-			styleDim.Render("SIZE:"),
 			styleErrDim.Render(formatBytes(d.FromBytes)),
-			styleDim.Render("→"),
 			styleOK.Render(formatBytes(d.ToBytes)),
 		))
 		delta := d.ToBytes - d.FromBytes
 		diffStyle := styleOK
-		if delta > 0 {
-			diffStyle = styleWarn
+		if delta < 0 {
+			diffStyle = styleErrDim
 		}
-		lines = append(lines, fmt.Sprintf("%s%s  %s",
+		lines = append(lines, fmt.Sprintf("%sDIFF: %s",
 			indent,
-			styleDim.Render("DIFF:"),
 			diffStyle.Render(formatSignedBytes(delta)),
 		))
 	}
@@ -912,7 +910,11 @@ func formatBytes(b int64) string {
 		exp++
 	}
 	suffixes := []string{"KiB", "MiB", "GiB", "TiB"}
-	return fmt.Sprintf("%.2f %s", float64(b)/float64(div), suffixes[exp])
+	val := float64(b) / float64(div)
+	if val >= 10 || val <= -10 {
+		return fmt.Sprintf("%.1f %s", val, suffixes[exp])
+	}
+	return fmt.Sprintf("%.2f %s", val, suffixes[exp])
 }
 
 func formatSignedBytes(b int64) string {
