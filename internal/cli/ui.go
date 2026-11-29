@@ -318,26 +318,37 @@ func (u *deployUI) renderFrameLocked(scrollLines []string, final bool) {
 	}
 
 	if len(u.order) > 0 {
-		var treeLines []string
 		if !final {
-			treeLines = u.formatActiveTreeLocked(width)
-		}
-		if u.hasLogs {
-			footer = append(footer, styleDim.Render("---"))
-		}
-		footer = append(footer, treeLines...)
-		nameW := 0
-		for _, name := range u.order {
-			nameW = max(nameW, len(name))
-		}
-		for _, name := range u.order {
-			np := u.nodes[name]
-			footer = append(footer, fitSingleLine(u.formatNodeFooter(np, nameW), width))
-			if final && np.status == "ok" && np.diff != nil {
-				footer = append(footer, formatDiffLines(np.diff, width)...)
+			treeLines := u.formatActiveTreeLocked(width)
+			if u.hasLogs {
+				footer = append(footer, styleDim.Render("---"))
 			}
-		}
-		if final {
+			footer = append(footer, treeLines...)
+			nameW := 0
+			for _, name := range u.order {
+				nameW = max(nameW, len(name))
+			}
+			for _, name := range u.order {
+				np := u.nodes[name]
+				footer = append(footer, fitSingleLine(u.formatNodeFooter(np, nameW), width))
+			}
+		} else {
+			if u.hasLogs {
+				footer = append(footer, styleDim.Render("---"))
+			}
+			for i, name := range u.order {
+				if i > 0 {
+					footer = append(footer, styleDim.Render("---"))
+				}
+				np := u.nodes[name]
+				footer = append(footer, fitSingleLine(u.formatNodeFinalHeader(np), width))
+				if np.status == "ok" && np.diff != nil {
+					if diffLines := formatDiffLines(np.diff, width, ""); len(diffLines) > 0 {
+						footer = append(footer, "")
+						footer = append(footer, diffLines...)
+					}
+				}
+			}
 			if summary := u.formatFinalSummaryLocked(); summary != "" {
 				footer = append(footer, styleDim.Render("---"))
 				footer = append(footer, fitSingleLine(summary, width))
@@ -511,8 +522,26 @@ func (u *deployUI) formatFinalSummaryLocked() string {
 		dur = fmt.Sprintf("%.1fs", elapsed.Seconds())
 	}
 
-	sep := styleDim.Render(" · ")
-	return strings.Join(parts, sep) + sep + styleDim.Render(dur)
+	return strings.Join(parts, "  ") + "  " + styleDim.Render(dur)
+}
+
+func (u *deployUI) formatNodeFinalHeader(np *nodeProgress) string {
+	var state string
+	switch np.status {
+	case "ok":
+		state = styleOK.Render("done")
+	case "skipped":
+		state = styleDim.Render("unchanged")
+	case "dry_run":
+		state = styleWarn.Render("dry-run")
+	default:
+		state = styleErr.Render(firstNonEmpty(np.status, "failed"))
+	}
+	dur := ""
+	if np.durationMS > 0 {
+		dur = "  " + styleDim.Render(formatDuration(np.durationMS))
+	}
+	return fmt.Sprintf("%s  %s%s", styleNode.Render(np.name), state, dur)
 }
 
 func formatDiffCounts(d *protocol.ClosureDiff) string {
@@ -770,13 +799,13 @@ func renderDiff(rawOut io.Writer, resp *protocol.DiffResponse) {
 
 // renderPackageDiff prints a compact, dix/nh-style indented package change list.
 func renderPackageDiff(out io.Writer, d *protocol.ClosureDiff, width int) {
-	for _, line := range formatDiffLines(d, width) {
+	for _, line := range formatDiffLines(d, width, "  ") {
 		_, _ = fmt.Fprintln(out, line)
 	}
 }
 
-// formatDiffLines renders dix-style indented package changes and closure metrics for one host.
-func formatDiffLines(d *protocol.ClosureDiff, width int) []string {
+// formatDiffLines renders dix-style package changes and closure metrics for one host.
+func formatDiffLines(d *protocol.ClosureDiff, width int, indent string) []string {
 	hasChanges := len(d.Updated) > 0 || len(d.Added) > 0 || len(d.Removed) > 0
 	hasMetrics := d.FromPaths > 0 || d.ToPaths > 0 || d.FromBytes > 0 || d.ToBytes > 0
 	if !hasChanges && !hasMetrics {
@@ -787,22 +816,23 @@ func formatDiffLines(d *protocol.ClosureDiff, width int) []string {
 	var lines []string
 	shown := 0
 	total := len(d.Updated) + len(d.Added) + len(d.Removed)
+	contIndent := indent + "    "
 
 	if len(d.Updated) > 0 {
-		lines = append(lines, "  "+styleBold.Render("CHANGED"))
+		lines = append(lines, indent+styleBold.Render("CHANGED"))
 		tag := fmt.Sprintf("[%s*]", styleWarn.Render("C"))
 		for _, u := range d.Updated {
 			if shown >= maxItems {
 				break
 			}
 			oldStyled, newStyled := formatVersionDiff(u.OldVersion, u.NewVersion)
-			line := fmt.Sprintf("  %s %s %s → %s", tag, styleBold.Render(u.Name), oldStyled, newStyled)
-			lines = append(lines, wrapLines(line, width, "      ")...)
+			line := fmt.Sprintf("%s%s %s %s → %s", indent, tag, styleBold.Render(u.Name), oldStyled, newStyled)
+			lines = append(lines, wrapLines(line, width, contIndent)...)
 			shown++
 		}
 	}
 	if len(d.Added) > 0 && shown < maxItems {
-		lines = append(lines, "  "+styleBold.Render("ADDED"))
+		lines = append(lines, indent+styleBold.Render("ADDED"))
 		tag := fmt.Sprintf("[%s*]", styleOK.Render("A"))
 		for _, a := range d.Added {
 			if shown >= maxItems {
@@ -812,13 +842,13 @@ func formatDiffLines(d *protocol.ClosureDiff, width int) []string {
 			if a.NewVersion != "" {
 				ver = " " + styleOK.Render(a.NewVersion)
 			}
-			line := fmt.Sprintf("  %s %s%s", tag, styleBold.Render(a.Name), ver)
-			lines = append(lines, wrapLines(line, width, "      ")...)
+			line := fmt.Sprintf("%s%s %s%s", indent, tag, styleBold.Render(a.Name), ver)
+			lines = append(lines, wrapLines(line, width, contIndent)...)
 			shown++
 		}
 	}
 	if len(d.Removed) > 0 && shown < maxItems {
-		lines = append(lines, "  "+styleBold.Render("REMOVED"))
+		lines = append(lines, indent+styleBold.Render("REMOVED"))
 		tag := fmt.Sprintf("[%s*]", styleErrDim.Render("R"))
 		for _, r := range d.Removed {
 			if shown >= maxItems {
@@ -828,15 +858,15 @@ func formatDiffLines(d *protocol.ClosureDiff, width int) []string {
 			if r.OldVersion != "" {
 				ver = " " + styleErrDim.Render(r.OldVersion)
 			}
-			line := fmt.Sprintf("  %s %s%s", tag, styleBold.Render(r.Name), ver)
-			lines = append(lines, wrapLines(line, width, "      ")...)
+			line := fmt.Sprintf("%s%s %s%s", indent, tag, styleBold.Render(r.Name), ver)
+			lines = append(lines, wrapLines(line, width, contIndent)...)
 			shown++
 		}
 	}
 	if total > shown {
-		lines = append(lines, styleDim.Render(fmt.Sprintf("  … +%d more package changes", total-shown)))
+		lines = append(lines, styleDim.Render(fmt.Sprintf("%s… +%d more package changes", indent, total-shown)))
 	}
-	if metrics := formatClosureMetrics(d, "  "); len(metrics) > 0 {
+	if metrics := formatClosureMetrics(d, indent); len(metrics) > 0 {
 		if len(lines) > 0 {
 			lines = append(lines, "")
 		}
