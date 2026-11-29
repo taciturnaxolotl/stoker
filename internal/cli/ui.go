@@ -316,6 +316,17 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 		u.order = append(u.order, ev.Node)
 	}
 
+	if ev.Log != nil {
+		// Build output scrolls above the frame like nom's "name> line".
+		line := stylePhase.Render(ev.Log.Name+">") + " " + ev.Log.Line
+		if len(u.order) > 1 {
+			line = styleNode.Render(ev.Node) + " " + line
+		}
+		np.lastPrintAt = time.Now()
+		u.renderFrameLocked(wrapLines(line, width, "  "), false)
+		return
+	}
+
 	var plainLines []string
 	if !u.tty {
 		plainLines = u.plainTransitionsLocked(np, ev)

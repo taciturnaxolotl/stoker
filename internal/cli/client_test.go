@@ -280,34 +280,34 @@ func TestPlainDeployUIForCI(t *testing.T) {
 	t.Log("\n" + string(md))
 }
 
-func TestGraphRowsRootsOnTop(t *testing.T) {
+func TestGraphRowsLikeNom(t *testing.T) {
 	d := func(n string) string { return "/nix/store/" + strings.Repeat("0", 32) + "-" + n + ".drv" }
-	g := &protocol.BuildGraph{Nodes: []protocol.GraphNode{
-		{Drv: d("system"), Name: "system", Deps: []int{1, 3}},
-		{Drv: d("etc"), Name: "etc", Deps: []int{2, 3}},
-		{Drv: d("stoker-1"), Name: "stoker-1"},
-		{Drv: d("units"), Name: "units"},
-	}}
+	// The darwin closure from a real deploy: stoker feeds both system-path and system-applications.
+	names := []string{"darwin-system", "etc", "system-path", "etc-registry.json", "system-applications", "stoker-1"}
+	g := &protocol.BuildGraph{}
+	for _, n := range names {
+		g.Nodes = append(g.Nodes, protocol.GraphNode{Drv: d(n), Name: n})
+	}
+	for _, e := range [][2]int{{0, 1}, {0, 4}, {1, 2}, {1, 3}, {2, 5}, {4, 5}} {
+		g.Nodes[e[0]].Deps = append(g.Nodes[e[0]].Deps, e[1])
+	}
 	np := &nodeProgress{graph: g, activeAt: time.Now(), active: []protocol.ActiveBuild{
-		{Kind: "build", Name: "stoker-1", Drv: d("stoker-1"), Phase: "buildPhase", ElapsedMS: 3000, EstimateMS: 15000},
+		{Kind: "build", Name: "stoker-1", Drv: d("stoker-1"), Phase: "buildPhase", ElapsedMS: 9000, EstimateMS: 16000},
+		{Kind: "build", Name: "etc-registry.json", Drv: d("etc-registry.json"), Status: "done"},
 	}}
 	np.noteDrvStates(np.active)
 
-	full := ansi.Strip(strings.Join(formatGraphRows(np, 10, np.activeAt), "\n"))
+	got := ansi.Strip(strings.Join(formatGraphRows(np, 12, np.activeAt), "\n"))
 	want := strings.Join([]string{
-		"⏸ system",
+		"┌─ ⏸ system-applications waiting for 1 ⏵",
+		"│     ┌─ ⏵ stoker-1 (buildPhase) ⏱ 9s (∅ 16s)",
+		"│  ┌─ ⏸ system-path",
+		"│  ├─ ✔ etc-registry.json",
 		"├─ ⏸ etc",
-		"│  └─ ⏵ stoker-1 (buildPhase) ⏱ 3s (∅ 15s)",
-		"└─ ⏸ units",
+		"⏸ darwin-system",
 	}, "\n")
-	if full != want {
-		t.Fatalf("graph rows:\n%s\nwant:\n%s", full, want)
-	}
-
-	// With two rows, the path collapses and the running build counts what it blocks.
-	tight := ansi.Strip(strings.Join(formatGraphRows(np, 2, np.activeAt), "\n"))
-	if tight != "⏸ system\n└─ ⏵ stoker-1 (buildPhase) ⏱ 3s (∅ 15s) (blocks 1)" {
-		t.Fatalf("tight graph rows:\n%s", tight)
+	if got != want {
+		t.Fatalf("graph rows:\n%s\nwant:\n%s", got, want)
 	}
 }
 

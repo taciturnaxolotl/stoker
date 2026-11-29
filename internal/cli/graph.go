@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"tangled.org/dunkirk.sh/stoker/internal/protocol"
@@ -36,11 +37,10 @@ func (np *nodeProgress) noteDrvStates(active []protocol.ActiveBuild) {
 	}
 }
 
-// formatGraphRows draws the build graph the way nh's renderer (rom) does:
-// roots on top, focused on running and failed builds. Each focused build gets
-// its path up to a root when rows allow, otherwise it is drawn at the top
-// level; spare rows go to recent builds and to planned builds that can start
-// next. Running builds say how many planned builds they block off screen.
+// formatGraphRows draws the build graph like nom: roots at the bottom, with
+// the work they wait on above. Selection follows nh's renderer (rom): running
+// and failed builds first, each with its path to a root when rows allow, then
+// recent builds and planned builds that can start next.
 func formatGraphRows(np *nodeProgress, maxRows int, now time.Time) []string {
 	g := np.graph
 	n := len(g.Nodes)
@@ -130,6 +130,22 @@ func formatGraphRows(np *nodeProgress, maxRows int, now time.Time) []string {
 	for _, i := range extra {
 		take(i)
 	}
+	// Spare rows reconnect what is shown: parents of shown rows, nearest first.
+	var queue []int
+	for i := range n {
+		if shown[i] {
+			queue = append(queue, i)
+		}
+	}
+	for len(queue) > 0 && remaining > 0 {
+		i := queue[0]
+		queue = queue[1:]
+		for _, p := range parents[i] {
+			if !shown[p] && take(p) {
+				queue = append(queue, p)
+			}
+		}
+	}
 	if !slices.Contains(shown, true) {
 		// Nothing has started yet: show the roots.
 		for i := range n {
@@ -137,42 +153,6 @@ func formatGraphRows(np *nodeProgress, maxRows int, now time.Time) []string {
 				take(i)
 			}
 		}
-	}
-
-	// blocks counts planned builds above i that have no row of their own.
-	blocks := func(i int) int {
-		seen := map[int]bool{}
-		stack := slices.Clone(parents[i])
-		count := 0
-		for len(stack) > 0 {
-			p := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			if seen[p] || state[p] != drvPlanned {
-				continue
-			}
-			seen[p] = true
-			if !shown[p] {
-				count++
-			}
-			stack = append(stack, parents[p]...)
-		}
-		return count
-	}
-	label := func(i int) string {
-		node := g.Nodes[i]
-		switch state[i] {
-		case drvRunning:
-			a := running[node.Drv]
-			s := formatActivity(a, time.Duration(a.ElapsedMS)*time.Millisecond+now.Sub(np.activeAt))
-			if b := blocks(i); b > 0 {
-				s += stylePlanned.Render(fmt.Sprintf(" (blocks %d)", b))
-			}
-			return s
-		case drvFailed, drvDone:
-			a := np.drvs[node.Drv]
-			return formatActivity(a, time.Duration(a.ElapsedMS)*time.Millisecond)
-		}
-		return stylePlanned.Render(glyphPlanned + " " + node.Name)
 	}
 
 	// Hang each shown row off its nearest shown ancestor; orphans become roots.
@@ -194,10 +174,67 @@ func formatGraphRows(np *nodeProgress, maxRows int, now time.Time) []string {
 		return cmp.Or(cmp.Compare(min(len(parents[a]), 1), min(len(parents[b]), 1)), rowOrder(a, b))
 	})
 
-	var out []string
+	// waiting counts the unfinished builds beneath i, like nom's "waiting for".
+	waiting := func(i int) string {
+		seen := map[int]bool{}
+		stack := slices.Clone(g.Nodes[i].Deps)
+		var run, plan, fail int
+		for len(stack) > 0 {
+			d := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if seen[d] {
+				continue
+			}
+			seen[d] = true
+			switch state[d] {
+			case drvRunning:
+				run++
+			case drvPlanned:
+				plan++
+			case drvFailed:
+				fail++
+			}
+			stack = append(stack, g.Nodes[d].Deps...)
+		}
+		var parts []string
+		if fail > 0 {
+			parts = append(parts, styleErr.Render(fmt.Sprintf("%d %s", fail, glyphWarn)))
+		}
+		if run > 0 {
+			parts = append(parts, styleRunning.Render(fmt.Sprintf("%d %s", run, glyphRunning)))
+		}
+		if plan > 0 {
+			parts = append(parts, stylePlanned.Render(fmt.Sprintf("%d %s", plan, glyphPlanned)))
+		}
+		if len(parts) == 0 {
+			return ""
+		}
+		return styleDim.Render(" waiting for ") + strings.Join(parts, " ")
+	}
+	label := func(i int) string {
+		node := g.Nodes[i]
+		switch state[i] {
+		case drvRunning:
+			a := running[node.Drv]
+			return formatActivity(a, time.Duration(a.ElapsedMS)*time.Millisecond+now.Sub(np.activeAt))
+		case drvFailed, drvDone:
+			a := np.drvs[node.Drv]
+			return formatActivity(a, time.Duration(a.ElapsedMS)*time.Millisecond)
+		}
+		s := stylePlanned.Render(glyphPlanned + " " + node.Name)
+		if len(kids[i]) == 0 {
+			// Only leaves summarise what they wait on; inner rows show it below them.
+			s += waiting(i)
+		}
+		return s
+	}
+
+	// Lay the forest out top-down, then flip it like nom so roots sit at the bottom.
+	type row struct{ prefix, conn, label string }
+	var rows []row
 	var walk func(i int, prefix, conn, childPrefix string)
 	walk = func(i int, prefix, conn, childPrefix string) {
-		out = append(out, frameStyle.Render(prefix+conn)+label(i))
+		rows = append(rows, row{prefix, conn, label(i)})
 		slices.SortFunc(kids[i], rowOrder)
 		for k, d := range kids[i] {
 			c, cp := "├─ ", "│  "
@@ -209,6 +246,15 @@ func formatGraphRows(np *nodeProgress, maxRows int, now time.Time) []string {
 	}
 	for _, r := range roots {
 		walk(r, "", "", "")
+	}
+	slices.Reverse(rows)
+	out := make([]string, len(rows))
+	for i, r := range rows {
+		conn := r.conn
+		if conn == "└─ " {
+			conn = "┌─ "
+		}
+		out[i] = frameStyle.Render(r.prefix+conn) + r.label
 	}
 	return out
 }
