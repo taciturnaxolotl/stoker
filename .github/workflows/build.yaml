@@ -1,0 +1,60 @@
+name: Build binaries
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Version stamped into the binary (tag or short commit)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            goos: linux
+            goarch: amd64
+            cgo: "0"
+          - os: ubuntu-latest
+            goos: linux
+            goarch: arm64
+            cgo: "0"
+          - os: macos-latest
+            goos: darwin
+            goarch: arm64
+            cgo: "1"
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build stoker-${{ matrix.goos }}-${{ matrix.goarch }}
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: ${{ matrix.cgo }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          # Commit builds report the short hash, matching the Nix package's version.
+          if [ "${#VERSION}" -eq 40 ]; then VERSION="${VERSION::7}"; fi
+          mkdir -p dist
+          go build \
+            -trimpath \
+            -ldflags "-s -w -X tangled.org/dunkirk.sh/stoker/internal/cli.Version=${VERSION}" \
+            -o "dist/stoker-${GOOS}-${GOARCH}" \
+            ./cmd/stoker
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stoker-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/stoker-${{ matrix.goos }}-${{ matrix.goarch }}
