@@ -18,6 +18,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
+	"tangled.org/dunkirk.sh/stoker/internal/nix"
 	"tangled.org/dunkirk.sh/stoker/internal/protocol"
 )
 
@@ -46,6 +47,14 @@ func isTTY(w io.Writer) bool {
 		return false
 	}
 	return term.IsTerminal(f.Fd())
+}
+
+func termSize(w io.Writer) (int, int, error) {
+	f, ok := w.(*os.File)
+	if !ok {
+		return 0, 0, os.ErrInvalid
+	}
+	return term.GetSize(f.Fd())
 }
 
 func terminalWidth(w io.Writer) int {
@@ -105,9 +114,9 @@ func withSpinner[T any](stderr io.Writer, enabled bool, label string, fn func() 
 	return res, err
 }
 
-// deployUI streams wrapped log lines into normal terminal scrollback above a
-// compact, single-line-per-node status footer (immune to resize ghosting).
-// When stdout is not a TTY, it falls back to plain streaming event lines.
+// deployUI streams log lines into normal terminal scrollback above a live,
+// nom-style frame (┏━ ┃ ┣━ ┗━ ∑) with one section per node. When stdout is
+// not a TTY, it falls back to plain streaming event lines.
 type deployUI struct {
 	rawOut io.Writer
 	out    io.Writer
@@ -118,7 +127,6 @@ type deployUI struct {
 	order       []string
 	nodes       map[string]*nodeProgress
 	fetchMsg    string
-	hasLogs     bool
 	footerLines int
 	frame       int
 	stopCh      chan struct{}
@@ -129,11 +137,10 @@ type nodeProgress struct {
 	name       string
 	phase      protocol.EventPhase
 	status     string
-	stats      string
 	buildStats *protocol.BuildStats
 	diff       *protocol.ClosureDiff
-	diffCounts string
 	active     []protocol.ActiveBuild
+	activeAt   time.Time
 	durationMS int64
 	startedAt  time.Time
 	finished   bool
@@ -185,8 +192,19 @@ func (u *deployUI) Close() {
 	<-u.stoppedCh
 }
 
+// isProgressLine reports tracker lines that only narrate what the live frame already shows.
+func isProgressLine(msg string) bool {
+	return msg == "" ||
+		strings.HasPrefix(msg, "building ") ||
+		strings.HasPrefix(msg, "fetching ") ||
+		strings.HasPrefix(msg, "uploading ")
+}
+
 func (u *deployUI) HandleEvent(ev protocol.Event) {
 	if !u.tty {
+		if ev.Phase == protocol.PhaseBuild && ev.Status == "" && ev.Error == "" && ev.Msg == "" {
+			return
+		}
 		renderEventLine(u.out, ev)
 		return
 	}
@@ -203,7 +221,7 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 			if ev.Status == "ok" {
 				u.fetchMsg = ""
 				rev := strings.TrimPrefix(ev.Msg, "resolved commit ")
-				line := fmt.Sprintf("%s %s %s", styleOK.Render(">"), styleDim.Render("commit"), styleAccent.Render(rev))
+				line := fmt.Sprintf("%s %s %s", styleOK.Render(">"), "Deploying", styleAccent.Render(rev))
 				scrollLines = append(scrollLines, wrapLines(line, width, "  ")...)
 			} else {
 				u.fetchMsg = ev.Msg
@@ -211,12 +229,12 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 		case protocol.PhaseDone:
 			u.fetchMsg = ""
 			if ev.Error != "" {
-				scrollLines = append(scrollLines, wrapLines(styleErr.Render("✗ "+cleanError(ev.Error)), width, "  ")...)
+				scrollLines = append(scrollLines, wrapLines(styleErr.Render("ERROR ")+cleanError(ev.Error), width, "  ")...)
 			} else if len(u.order) == 0 {
 				if ev.Status == "ok" {
-					scrollLines = append(scrollLines, styleOK.Render("✓ "+firstNonEmpty(ev.Msg, "deploy complete")))
+					scrollLines = append(scrollLines, styleOK.Render("> ")+firstNonEmpty(ev.Msg, "deploy complete"))
 				} else {
-					scrollLines = append(scrollLines, styleErr.Render("✗ "+firstNonEmpty(ev.Msg, "deploy failed")))
+					scrollLines = append(scrollLines, styleErr.Render("ERROR ")+firstNonEmpty(ev.Msg, "deploy failed"))
 				}
 			}
 		}
@@ -237,13 +255,13 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 	}
 	if ev.Active != nil {
 		np.active = *ev.Active
+		np.activeAt = time.Now()
 	}
 	if ev.BuildStats != nil {
 		np.buildStats = ev.BuildStats
 	}
 	if ev.Diff != nil {
 		np.diff = ev.Diff
-		np.diffCounts = formatDiffCounts(ev.Diff)
 	}
 	if ev.Phase != protocol.PhaseBuild || ev.Status != "" || ev.Error != "" {
 		np.active = nil
@@ -255,8 +273,13 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 			return
 		}
 		np.lastLog = body
-		line := styleNode.Render(ev.Node) + " " + body
-		scrollLines = append(scrollLines, wrapLines(line, width, "  ")...)
+		prefix := styleNode.Render(ev.Node) + " "
+		for i, l := range strings.Split(body, "\n") {
+			if i > 0 {
+				prefix = styleDim.Render(ev.Node+">") + " "
+			}
+			scrollLines = append(scrollLines, wrapLines(prefix+l, width, "  ")...)
+		}
 	}
 
 	if ev.Error != "" {
@@ -284,24 +307,17 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 				emitScroll(formatBuildSummary(ev.Msg))
 			}
 		default:
-			if ev.Phase == protocol.PhaseBuild {
-				if stats, rest := splitBuildStats(ev.Msg); stats != "" {
-					np.stats = stats
-					if rest != "" && ev.Active == nil {
-						if formatted, ok := formatLogBody(rest); ok {
-							emitScroll(formatted)
-						}
-					}
-				} else if ev.Active == nil {
-					if formatted, ok := formatLogBody(ev.Msg); ok {
-						emitScroll(formatted)
-					}
+			switch {
+			case ev.Phase == protocol.PhaseBuild:
+				if ev.Active != nil && isProgressLine(ev.Msg) {
+					break
 				}
-			} else if ev.Phase == protocol.PhaseDiff {
-				// Diff details are rendered cleanly in the final dix-style summary block.
-			} else if ev.Phase == protocol.PhaseActivate && ev.Msg != "" {
+				if formatted, ok := formatLogBody(ev.Msg); ok {
+					emitScroll(formatted)
+				}
+			case ev.Phase == protocol.PhaseActivate && ev.Msg != "":
 				emitScroll(stylePhase.Render("activating"))
-			} else if ev.Phase == protocol.PhaseRoute && ev.Msg != "" && !strings.Contains(ev.Msg, "(builder role)") {
+			case ev.Phase == protocol.PhaseRoute && ev.Msg != "" && !strings.Contains(ev.Msg, "(builder role)"):
 				emitScroll(ev.Msg)
 			}
 		}
@@ -312,61 +328,17 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 
 func (u *deployUI) renderFrameLocked(scrollLines []string, final bool) {
 	width := terminalWidth(u.rawOut)
-	if len(scrollLines) > 0 {
-		u.hasLogs = true
-	}
 
 	var footer []string
 	if u.fetchMsg != "" && len(u.order) == 0 {
 		line := fmt.Sprintf("%s %s", styleAccent.Render(spinnerFrames[u.frame%len(spinnerFrames)]), styleDim.Render(u.fetchMsg))
 		footer = append(footer, fitSingleLine(line, width))
 	}
-
 	if len(u.order) > 0 {
-		if !final {
-			treeLines := u.formatActiveTreeLocked(width)
-			if u.hasLogs {
-				footer = append(footer, styleDim.Render("---"))
-			}
-			footer = append(footer, treeLines...)
-			nameW := 0
-			for _, name := range u.order {
-				nameW = max(nameW, len(name))
-			}
-			for _, name := range u.order {
-				np := u.nodes[name]
-				footer = append(footer, fitSingleLine(u.formatNodeFooter(np, nameW), width))
-			}
+		if final {
+			footer = append(footer, u.formatFinalLocked(width)...)
 		} else {
-			if u.hasLogs {
-				footer = append(footer, styleDim.Render("---"))
-			}
-			nameW := 0
-			for _, name := range u.order {
-				nameW = max(nameW, len(name))
-			}
-			prevHadDiff := false
-			for i, name := range u.order {
-				np := u.nodes[name]
-				var diffLines []string
-				if np.status == "ok" && np.diff != nil {
-					diffLines = formatDiffLines(np.diff, width, "")
-				}
-				hasDiff := len(diffLines) > 0
-				if i > 0 && (hasDiff || prevHadDiff) {
-					footer = append(footer, styleDim.Render("---"))
-				}
-				footer = append(footer, fitSingleLine(u.formatNodeFinalHeader(np, nameW, hasDiff), width))
-				if hasDiff {
-					footer = append(footer, "")
-					footer = append(footer, diffLines...)
-				}
-				prevHadDiff = hasDiff
-			}
-			if summary := u.formatFinalSummaryLocked(); summary != "" {
-				footer = append(footer, styleDim.Render("---"))
-				footer = append(footer, fitSingleLine(summary, width))
-			}
+			footer = append(footer, u.formatLiveFrameLocked(width)...)
 		}
 	}
 
@@ -400,49 +372,390 @@ func (u *deployUI) renderFrameLocked(scrollLines []string, final bool) {
 	u.footerLines = len(footer)
 }
 
-func (u *deployUI) formatActiveTreeLocked(width int) []string {
-	const maxPerNode = 5
-	var activeNodes []*nodeProgress
-	for _, name := range u.order {
-		if np := u.nodes[name]; !np.finished && len(np.active) > 0 {
-			activeNodes = append(activeNodes, np)
-		}
-	}
-	if len(activeNodes) == 0 {
-		return nil
+// nom frame glyphs and colors (nix-output-monitor lib/NOM/Print.hs).
+const (
+	glyphRunning = "⏵"
+	glyphDone    = "✔"
+	glyphPlanned = "⏸"
+	glyphWarn    = "⚠"
+	glyphDown    = "↓"
+	glyphUp      = "↑"
+	glyphClock   = "⏱"
+	glyphSum     = "∑"
+)
+
+var (
+	frameStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("4"))
+	styleRunning = lipgloss.NewStyle().Foreground(lipgloss.Color("3")).Bold(true)
+	stylePlanned = lipgloss.NewStyle().Foreground(lipgloss.Color("4"))
+	styleHost    = lipgloss.NewStyle().Foreground(lipgloss.Color("5"))
+)
+
+// formatLiveFrameLocked renders the in-progress deploy as a nom-style frame:
+//
+//	┏━ ⠋ beef  build  ⏱ 41s
+//	┃  ⏵ stoker-9f65a6d (buildPhase) ⏱ 12s
+//	┃  ↓ ⏵ foo-1.2 from cache.nixos.org 1.2 MiB/3.4 MiB ⏱ 2s
+//	┣━ ✔ prattle  done  ⏱ 19.2s
+//	┗━ ∑ ⏵ 1 │ ✔ 3 │ ⏸ 5 │ ↓ ⏵ 1 │ ↓ ✔ 4 │ ⏱ 1m02s
+func (u *deployUI) formatLiveFrameLocked(width int) []string {
+	maxRows := 6
+	if _, h, err := termSize(u.rawOut); err == nil && h > 0 {
+		maxRows = max(3, h/3/max(1, u.activeNodeCountLocked()))
 	}
 
-	showNodeHeader := len(activeNodes) > 1 || len(u.order) > 1
 	var lines []string
-	for _, np := range activeNodes {
-		if showNodeHeader {
-			lines = append(lines, fitSingleLine(styleDim.Render(np.name), width))
+	var total protocol.BuildStats
+	multi := len(u.order) > 1
+	for i, name := range u.order {
+		np := u.nodes[name]
+		corner := "┣━"
+		if i == 0 {
+			corner = "┏━"
 		}
-		shown := min(len(np.active), maxPerNode)
-		hasOverflow := len(np.active) > shown
-		for i := range shown {
-			act := np.active[i]
-			conn := "├─"
-			if i == shown-1 && !hasOverflow {
-				conn = "└─"
+		lines = append(lines, fitSingleLine(frameStyle.Render(corner)+" "+u.formatNodeHeader(np, multi), width))
+		if !np.finished {
+			for _, row := range u.formatActivityRows(np, maxRows) {
+				lines = append(lines, fitSingleLine(frameStyle.Render("┃")+"  "+row, width))
 			}
-			label := act.Name
-			if act.Kind == "fetch" {
-				label = stylePhase.Render(act.Name)
-			}
-			phase := ""
-			if act.Phase != "" {
-				phase = " " + styleWarn.Render(act.Phase)
-			}
-			line := fmt.Sprintf("  %s %s%s", styleDim.Render(conn), label, phase)
-			lines = append(lines, fitSingleLine(line, width))
 		}
-		if hasOverflow {
-			line := fmt.Sprintf("  %s %s", styleDim.Render("└─"), styleDim.Render(fmt.Sprintf("… +%d more", len(np.active)-shown)))
-			lines = append(lines, fitSingleLine(line, width))
+		if s := np.buildStats; s != nil && !np.finished {
+			total.Running += s.Running
+			total.Done += s.Done
+			total.Expected += s.Expected
+			total.Failed += s.Failed
+			total.FetchRunning += s.FetchRunning
+			total.FetchDone += s.FetchDone
+			total.FetchExpected += s.FetchExpected
 		}
 	}
+
+	cells := statCells(&total)
+	cells = append(cells, styleDim.Render(glyphClock+" "+formatClock(time.Since(u.startedAt))))
+	lines = append(lines, fitSingleLine(frameStyle.Render("┗━")+" "+glyphSum+" "+strings.Join(cells, styleDim.Render(" │ ")), width))
 	return lines
+}
+
+func (u *deployUI) activeNodeCountLocked() int {
+	n := 0
+	for _, name := range u.order {
+		if np := u.nodes[name]; !np.finished && len(np.active) > 0 {
+			n++
+		}
+	}
+	return n
+}
+
+func (u *deployUI) formatNodeHeader(np *nodeProgress, withStats bool) string {
+	var icon, state string
+	switch {
+	case !np.finished:
+		icon = styleAccent.Render(spinnerFrames[u.frame%len(spinnerFrames)])
+		state = stylePhase.Render(string(np.phase))
+		if withStats && np.buildStats != nil {
+			if cells := statCells(np.buildStats); len(cells) > 0 {
+				state += "  " + strings.Join(cells, styleDim.Render(" │ "))
+			}
+		}
+	case np.status == "ok":
+		icon = styleOK.Render(glyphDone)
+		state = styleOK.Render("done")
+		if c := formatDiffCounts(np.diff); c != "" {
+			state += " " + c
+		}
+	case np.status == "skipped":
+		icon = styleDim.Render("·")
+		state = styleDim.Render("unchanged")
+	case np.status == "dry_run":
+		icon = styleWarn.Render("○")
+		state = styleWarn.Render("dry-run")
+	default:
+		icon = styleErr.Render(glyphWarn)
+		state = styleErr.Render(np.status)
+	}
+
+	elapsed := time.Duration(np.durationMS) * time.Millisecond
+	if np.durationMS == 0 {
+		elapsed = time.Since(np.startedAt)
+	}
+	return fmt.Sprintf("%s %s  %s  %s", icon, styleBold.Render(np.name), state, styleDim.Render(glyphClock+" "+formatClock(elapsed)))
+}
+
+// formatActivityRows renders running builds and transfers, then recently
+// finished ones, nom-style, capped at maxRows.
+func (u *deployUI) formatActivityRows(np *nodeProgress, maxRows int) []string {
+	since := time.Since(np.activeAt)
+	var rows []string
+	shown := 0
+	for _, a := range np.active {
+		if shown >= maxRows {
+			break
+		}
+		if a.Status != "" && shown >= maxRows-1 {
+			continue
+		}
+		elapsed := time.Duration(a.ElapsedMS) * time.Millisecond
+		if a.Status == "" {
+			elapsed += since
+		}
+		rows = append(rows, formatActivity(a, elapsed))
+		shown++
+	}
+	running := 0
+	for _, a := range np.active {
+		if a.Status == "" {
+			running++
+		}
+	}
+	if hidden := running - min(running, shown); hidden > 0 {
+		rows = append(rows, styleDim.Render(fmt.Sprintf("… +%d more", hidden)))
+	}
+	return rows
+}
+
+func formatActivity(a protocol.ActiveBuild, elapsed time.Duration) string {
+	clock := ""
+	if elapsed >= time.Second {
+		clock = " " + glyphClock + " " + formatClock(elapsed)
+	}
+	var b strings.Builder
+	switch a.Kind {
+	case "fetch", "upload":
+		arrow, dir := glyphDown, "from"
+		if a.Kind == "upload" {
+			arrow, dir = glyphUp, "to"
+		}
+		switch a.Status {
+		case "":
+			b.WriteString(styleRunning.Render(arrow + " " + glyphRunning + " " + a.Name))
+			if a.Host != "" {
+				b.WriteString(" " + dir + " " + styleHost.Render(a.Host))
+			}
+			if a.BytesExp > 0 {
+				fmt.Fprintf(&b, " %s/%s", formatBytes(a.BytesDone), formatBytes(a.BytesExp))
+			}
+			b.WriteString(clock)
+		default:
+			b.WriteString(styleOK.Render(arrow + " " + glyphDone + " " + a.Name))
+			detail := ""
+			if a.BytesDone > 0 {
+				detail += " " + formatBytes(a.BytesDone)
+			}
+			detail += clock
+			b.WriteString(styleDim.Render(detail))
+		}
+	default:
+		host := ""
+		if a.Host != "" {
+			host = " on " + styleHost.Render(a.Host)
+		}
+		switch a.Status {
+		case "":
+			b.WriteString(styleRunning.Render(glyphRunning + " " + a.Name))
+			b.WriteString(host)
+			if a.Phase != "" {
+				b.WriteString(" " + styleBold.Render("("+a.Phase+")"))
+			}
+			b.WriteString(clock)
+		case "failed":
+			b.WriteString(styleErr.Render(glyphWarn + " " + a.Name))
+			b.WriteString(host)
+			msg := " failed"
+			if elapsed >= time.Second {
+				msg += " after " + glyphClock + " " + formatClock(elapsed)
+			}
+			if a.Phase != "" {
+				msg += " in " + a.Phase
+			}
+			b.WriteString(styleErrDim.Render(msg))
+		default:
+			b.WriteString(styleOK.Render(glyphDone + " " + a.Name))
+			if a.Host != "" {
+				b.WriteString(styleDim.Render(" on " + a.Host))
+			}
+			b.WriteString(styleDim.Render(clock))
+		}
+	}
+	return b.String()
+}
+
+// statCells renders nom's summary cells: builds ⏵ running │ ✔ done │ ⏸ planned
+// (and ⚠ failed), then downloads ↓ ⏵ │ ↓ ✔ │ ↓ ⏸. Non-zero numbers are bold.
+func statCells(s *protocol.BuildStats) []string {
+	if s == nil {
+		return nil
+	}
+	cell := func(st lipgloss.Style, glyph string, n int64) string {
+		if n > 0 {
+			st = st.Bold(true)
+		} else {
+			st = st.Bold(false)
+		}
+		return st.Render(fmt.Sprintf("%s %d", glyph, n))
+	}
+	yellow := lipgloss.NewStyle().Foreground(lipgloss.Color("3"))
+	green := lipgloss.NewStyle().Foreground(lipgloss.Color("2"))
+	blue := lipgloss.NewStyle().Foreground(lipgloss.Color("4"))
+	red := lipgloss.NewStyle().Foreground(lipgloss.Color("1"))
+
+	var cells []string
+	if s.Expected > 0 || s.Running > 0 || s.Done > 0 || s.Failed > 0 {
+		planned := max(s.Expected-s.Done-s.Running-s.Failed, 0)
+		cells = append(cells,
+			cell(yellow, glyphRunning, s.Running),
+			cell(green, glyphDone, s.Done),
+			cell(blue, glyphPlanned, planned),
+		)
+		if s.Failed > 0 {
+			cells = append(cells, cell(red, glyphWarn, s.Failed))
+		}
+	}
+	if s.FetchExpected > 0 || s.FetchRunning > 0 || s.FetchDone > 0 {
+		planned := max(s.FetchExpected-s.FetchDone-s.FetchRunning, 0)
+		cells = append(cells,
+			cell(yellow, glyphDown+" "+glyphRunning, s.FetchRunning),
+			cell(green, glyphDown+" "+glyphDone, s.FetchDone),
+			cell(blue, glyphDown+" "+glyphPlanned, planned),
+		)
+	}
+	return cells
+}
+
+// formatClock renders durations like nom: 7s, 1m02s, 1h02m03s.
+func formatClock(d time.Duration) string {
+	s := int(d.Round(time.Second).Seconds())
+	switch {
+	case s < 60:
+		return fmt.Sprintf("%ds", s)
+	case s < 3600:
+		return fmt.Sprintf("%dm%02ds", s/60, s%60)
+	default:
+		return fmt.Sprintf("%dh%02dm%02ds", s/3600, (s/60)%60, s%60)
+	}
+}
+
+// formatFinalLocked prints per-node results with dix-style package diffs and a
+// nom-style closing line.
+func (u *deployUI) formatFinalLocked(width int) []string {
+	var lines []string
+	for i, name := range u.order {
+		np := u.nodes[name]
+		var diffLines []string
+		if np.status == "ok" && np.diff != nil {
+			diffLines = formatDiffLines(np.diff, width, "")
+		}
+		// Hosts with a diff block get a blank line on both sides; bare status lines stay packed.
+		if i > 0 && len(diffLines) > 0 && lines[len(lines)-1] != "" {
+			lines = append(lines, "")
+		}
+		lines = append(lines, fitSingleLine(u.formatNodeFinalHeader(np), width))
+		if len(diffLines) > 0 {
+			lines = append(lines, diffLines...)
+			if i < len(u.order)-1 {
+				lines = append(lines, "")
+			}
+		}
+	}
+	if summary := u.formatFinalSummaryLocked(); summary != "" {
+		lines = append(lines, "", fitSingleLine(summary, width))
+	}
+	return lines
+}
+
+func (u *deployUI) formatFinalSummaryLocked() string {
+	var deployed, unchanged, dryRun, canceled, failed int
+	for _, name := range u.order {
+		np := u.nodes[name]
+		switch {
+		case !np.finished:
+			canceled++
+		case np.status == "ok":
+			deployed++
+		case np.status == "skipped":
+			unchanged++
+		case np.status == "dry_run":
+			dryRun++
+		default:
+			failed++
+		}
+	}
+
+	var parts []string
+	if deployed > 0 {
+		parts = append(parts, styleOK.Render(fmt.Sprintf("%s %d deployed", glyphDone, deployed)))
+	}
+	if dryRun > 0 {
+		parts = append(parts, styleWarn.Render(fmt.Sprintf("○ %d would deploy", dryRun)))
+	}
+	if unchanged > 0 {
+		parts = append(parts, styleDim.Render(fmt.Sprintf("· %d unchanged", unchanged)))
+	}
+	if canceled > 0 {
+		parts = append(parts, styleWarn.Render(fmt.Sprintf("%s %d canceled", glyphPlanned, canceled)))
+	}
+	if failed > 0 {
+		parts = append(parts, styleErr.Render(fmt.Sprintf("%s %d failed", glyphWarn, failed)))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+
+	now := time.Now()
+	elapsed := formatClock(now.Sub(u.startedAt))
+	var end string
+	switch {
+	case failed > 0 || canceled > 0:
+		end = styleErrDim.Render(fmt.Sprintf("Exited at %s after %s", now.Format("15:04:05"), elapsed))
+	default:
+		end = styleOK.Render(fmt.Sprintf("Finished at %s after %s", now.Format("15:04:05"), elapsed))
+	}
+	sep := styleDim.Render(" │ ")
+	return glyphSum + " " + strings.Join(parts, sep) + sep + end
+}
+
+func (u *deployUI) formatNodeFinalHeader(np *nodeProgress) string {
+	var state string
+	switch {
+	case !np.finished:
+		state = styleWarn.Render(glyphPlanned + " canceled")
+	case np.status == "ok":
+		state = styleOK.Render(glyphDone + " done")
+	case np.status == "skipped":
+		state = styleDim.Render("· unchanged")
+	case np.status == "dry_run":
+		state = styleWarn.Render("○ dry-run")
+	default:
+		state = styleErr.Render(glyphWarn + " " + firstNonEmpty(np.status, "failed"))
+	}
+	dur := ""
+	if np.durationMS > 0 {
+		dur = "  " + styleDim.Render(glyphClock+" "+formatClock(time.Duration(np.durationMS)*time.Millisecond))
+	}
+	return fmt.Sprintf("%s %s  %s%s", styleOK.Render(">"), styleNode.Render(np.name), state, dur)
+}
+
+func formatDiffCounts(d *protocol.ClosureDiff) string {
+	if d == nil {
+		return ""
+	}
+	var parts []string
+	if len(d.Updated) > 0 {
+		parts = append(parts, styleWarn.Render(fmt.Sprintf("~%d", len(d.Updated))))
+	}
+	if len(d.Added) > 0 {
+		parts = append(parts, styleOK.Render(fmt.Sprintf("+%d", len(d.Added))))
+	}
+	if len(d.Removed) > 0 {
+		parts = append(parts, styleErrDim.Render(fmt.Sprintf("-%d", len(d.Removed))))
+	}
+	return strings.Join(parts, " ")
+}
+
+func fitSingleLine(s string, width int) string {
+	if width <= 0 || ansi.StringWidth(s) <= width {
+		return s
+	}
+	return ansi.Truncate(s, width, "…")
 }
 
 // formatLogBody cleans and styles a build log line without leading arrows.
@@ -450,6 +763,10 @@ func formatLogBody(msg string) (string, bool) {
 	s := strings.TrimSpace(msg)
 	if s == "" || isNoisyLogLine(s) {
 		return "", false
+	}
+	if strings.ContainsAny(s, "\n\x1b") {
+		// Multi-line or already-colored output (nix errors with log tails) passes through untouched.
+		return s, true
 	}
 	if strings.HasPrefix(s, "building '/nix/store/") {
 		s = "building " + strings.TrimSuffix(shortStoreName(strings.Trim(strings.TrimPrefix(s, "building "), "'.")), ".drv")
@@ -494,179 +811,6 @@ func formatBuildSummary(s string) string {
 		return left + " " + styleDim.Render("→") + " " + styleOK.Render(right)
 	}
 	return cleaned
-}
-
-func (u *deployUI) formatFinalSummaryLocked() string {
-	var deployed, unchanged, dryRun, canceled, failed int
-	for _, name := range u.order {
-		np := u.nodes[name]
-		switch {
-		case !np.finished:
-			canceled++
-		case np.status == "ok":
-			deployed++
-		case np.status == "skipped":
-			unchanged++
-		case np.status == "dry_run":
-			dryRun++
-		default:
-			failed++
-		}
-	}
-
-	var parts []string
-	if deployed > 0 {
-		parts = append(parts, styleOK.Render(fmt.Sprintf("%d deployed", deployed)))
-	}
-	if dryRun > 0 {
-		parts = append(parts, styleWarn.Render(fmt.Sprintf("%d would deploy", dryRun)))
-	}
-	if unchanged > 0 {
-		parts = append(parts, styleDim.Render(fmt.Sprintf("%d unchanged", unchanged)))
-	}
-	if canceled > 0 {
-		parts = append(parts, styleWarn.Render(fmt.Sprintf("%d canceled", canceled)))
-	}
-	if failed > 0 {
-		parts = append(parts, styleErr.Render(fmt.Sprintf("%d failed", failed)))
-	}
-	if len(parts) == 0 {
-		return ""
-	}
-
-	elapsed := time.Since(u.startedAt)
-	var dur string
-	if elapsed >= time.Minute {
-		dur = fmt.Sprintf("%dm%02ds", int(elapsed.Minutes()), int(elapsed.Seconds())%60)
-	} else {
-		dur = fmt.Sprintf("%.1fs", elapsed.Seconds())
-	}
-
-	return strings.Join(parts, "  ") + "  " + styleDim.Render(dur)
-}
-
-func (u *deployUI) formatNodeFinalHeader(np *nodeProgress, nameW int, hasDiff bool) string {
-	var state string
-	switch {
-	case !np.finished:
-		state = styleWarn.Render("canceled")
-	case np.status == "ok":
-		state = styleOK.Render("done")
-	case np.status == "skipped":
-		state = styleDim.Render("unchanged")
-	case np.status == "dry_run":
-		state = styleWarn.Render("dry-run")
-	default:
-		state = styleErr.Render(firstNonEmpty(np.status, "failed"))
-	}
-	dur := ""
-	if np.durationMS > 0 {
-		dur = "  " + styleDim.Render(formatDuration(np.durationMS))
-	}
-	name := np.name
-	if !hasDiff {
-		name = fmt.Sprintf("%-*s", nameW, np.name)
-	}
-	return fmt.Sprintf("%s  %s%s", styleNode.Render(name), state, dur)
-}
-
-func formatDiffCounts(d *protocol.ClosureDiff) string {
-	var parts []string
-	if len(d.Added) > 0 {
-		parts = append(parts, styleOK.Render(fmt.Sprintf("+%d", len(d.Added))))
-	}
-	if len(d.Removed) > 0 {
-		parts = append(parts, styleErrDim.Render(fmt.Sprintf("-%d", len(d.Removed))))
-	}
-	if len(d.Updated) > 0 {
-		parts = append(parts, styleWarn.Render(fmt.Sprintf("~%d", len(d.Updated))))
-	}
-	return strings.Join(parts, " ")
-}
-
-func (u *deployUI) formatNodeFooter(np *nodeProgress, nameW int) string {
-	var icon, state string
-	switch {
-	case !np.finished:
-		icon = styleAccent.Render(spinnerFrames[u.frame%len(spinnerFrames)])
-		switch np.phase {
-		case protocol.PhaseActivate:
-			state = styleNode.Render(string(np.phase))
-		case protocol.PhaseBuild:
-			state = styleAccent.Render(string(np.phase))
-			if bs := formatBuildStats(np.buildStats, np.stats); bs != "" {
-				state += "  " + bs
-			}
-		default:
-			state = stylePhase.Render(string(np.phase))
-		}
-	case np.status == "ok":
-		icon = styleOK.Render("✓")
-		state = styleOK.Render("done")
-		if np.diffCounts != "" {
-			state += " " + np.diffCounts
-		}
-	case np.status == "skipped":
-		icon = styleDim.Render("·")
-		state = styleDim.Render("unchanged")
-	case np.status == "dry_run":
-		icon = styleWarn.Render("○")
-		state = styleWarn.Render("dry-run")
-	default:
-		icon = styleErr.Render("✗")
-		state = styleErr.Render(np.status)
-	}
-
-	dur := ""
-	if np.durationMS > 0 {
-		dur = styleDim.Render(" " + formatDuration(np.durationMS))
-	} else if !np.finished {
-		dur = styleDim.Render(fmt.Sprintf(" %.0fs", time.Since(np.startedAt).Seconds()))
-	}
-
-	return fmt.Sprintf("%s %s  %s%s", icon, styleBold.Render(fmt.Sprintf("%-*s", nameW, np.name)), state, dur)
-}
-
-// formatBuildStats renders nom-style colored build/fetch counters (▸ running | ✓ done | ⏸ queued).
-func formatBuildStats(s *protocol.BuildStats, fallback string) string {
-	if s == nil {
-		if fallback == "" {
-			return ""
-		}
-		return styleDim.Render(fallback)
-	}
-	sep := styleDim.Render(" | ")
-	var parts []string
-	if s.Expected > 0 || s.Running > 0 || s.Done > 0 {
-		queued := max(s.Expected-s.Done-s.Running, 0)
-		parts = append(parts,
-			styleWarn.Render(fmt.Sprintf("▸ %d", s.Running)),
-			styleOK.Render(fmt.Sprintf("✓ %d", s.Done)),
-			stylePhase.Render(fmt.Sprintf("⏸ %d", queued)),
-		)
-	}
-	if s.FetchExpected > 0 {
-		parts = append(parts, stylePhase.Render(fmt.Sprintf("↓ %d/%d", s.FetchDone, s.FetchExpected)))
-	}
-	return strings.Join(parts, sep)
-}
-
-func fitSingleLine(s string, width int) string {
-	if width <= 0 || ansi.StringWidth(s) <= width {
-		return s
-	}
-	return ansi.Truncate(s, width, "…")
-}
-
-// splitBuildStats splits "↓ 3/12 ↑ 1/4  building foo" into ("↓ 3/12 ↑ 1/4", "building foo").
-func splitBuildStats(msg string) (string, string) {
-	if !strings.HasPrefix(msg, "↓ ") && !strings.HasPrefix(msg, "↑ ") {
-		return "", msg
-	}
-	if stats, rest, ok := strings.Cut(msg, "  "); ok {
-		return stats, rest
-	}
-	return msg, ""
 }
 
 func renderEventLine(out io.Writer, ev protocol.Event) {
@@ -854,7 +998,27 @@ func renderPackageDiff(out io.Writer, d *protocol.ClosureDiff, width int) {
 	}
 }
 
-// formatDiffLines renders dix-style package changes and closure metrics for one host.
+// dix colors (manic-systems/dix src/render.rs).
+var (
+	dixYellow  = lipgloss.NewStyle().Foreground(lipgloss.Color("3"))
+	dixRed     = lipgloss.NewStyle().Foreground(lipgloss.Color("1"))
+	dixGreen   = lipgloss.NewStyle().Foreground(lipgloss.Color("2"))
+	dixCyan    = lipgloss.NewStyle().Foreground(lipgloss.Color("14"))
+	dixMagenta = lipgloss.NewStyle().Foreground(lipgloss.Color("5"))
+	dixBlueIt  = lipgloss.NewStyle().Foreground(lipgloss.Color("4")).Italic(true)
+)
+
+// dixSizeNoise mirrors dix: per-package size deltas at or below 8 KiB are not shown.
+const dixSizeNoise = 8 * 1024
+
+// formatDiffLines renders one host's closure diff exactly like dix:
+//
+//	CHANGED (2)
+//	[U.] linux-firmware 20260221 -> 20260309, +9.67 KiB
+//	[C*] source         -9.67 KiB
+//
+//	PATHS: 7529 -> 7536 (+5054, -5047)
+//	SIZE: 1.2 GiB -> 1.3 GiB (+12 MiB)
 func formatDiffLines(d *protocol.ClosureDiff, width int, indent string) []string {
 	hasChanges := len(d.Updated) > 0 || len(d.Added) > 0 || len(d.Removed) > 0
 	hasMetrics := d.FromPaths > 0 || d.ToPaths > 0 || d.FromBytes > 0 || d.ToBytes > 0
@@ -862,114 +1026,276 @@ func formatDiffLines(d *protocol.ClosureDiff, width int, indent string) []string
 		return nil
 	}
 
-	const maxItems = 12
-	var lines []string
-	shown := 0
-	total := len(d.Updated) + len(d.Added) + len(d.Removed)
-	contIndent := indent + "    "
+	nameW := 0
+	for _, group := range [][]protocol.PackageChange{d.Updated, d.Added, d.Removed} {
+		for _, pc := range group {
+			nameW = max(nameW, len(pc.Name))
+		}
+	}
+	nameW++
 
-	if len(d.Updated) > 0 {
-		lines = append(lines, indent+styleBold.Render("CHANGED"))
-		tag := fmt.Sprintf("[%s*]", styleWarn.Render("C"))
-		for _, u := range d.Updated {
-			if shown >= maxItems {
-				break
-			}
-			oldStyled, newStyled := formatVersionDiff(u.OldVersion, u.NewVersion)
-			line := fmt.Sprintf("%s%s %s %s → %s", indent, tag, styleBold.Render(u.Name), oldStyled, newStyled)
-			lines = append(lines, wrapLines(line, width, contIndent)...)
-			shown++
+	var lines []string
+	contIndent := indent + "     "
+	groups := []struct {
+		title string
+		items []protocol.PackageChange
+	}{{"CHANGED", d.Updated}, {"ADDED", d.Added}, {"REMOVED", d.Removed}}
+	for _, g := range groups {
+		if len(g.items) == 0 {
+			continue
 		}
-	}
-	if len(d.Added) > 0 && shown < maxItems {
-		lines = append(lines, indent+styleBold.Render("ADDED"))
-		tag := fmt.Sprintf("[%s*]", styleOK.Render("A"))
-		for _, a := range d.Added {
-			if shown >= maxItems {
-				break
-			}
-			ver := ""
-			if a.NewVersion != "" {
-				ver = " " + styleOK.Render(a.NewVersion)
-			}
-			line := fmt.Sprintf("%s%s %s%s", indent, tag, styleBold.Render(a.Name), ver)
-			lines = append(lines, wrapLines(line, width, contIndent)...)
-			shown++
-		}
-	}
-	if len(d.Removed) > 0 && shown < maxItems {
-		lines = append(lines, indent+styleBold.Render("REMOVED"))
-		tag := fmt.Sprintf("[%s*]", styleErrDim.Render("R"))
-		for _, r := range d.Removed {
-			if shown >= maxItems {
-				break
-			}
-			ver := ""
-			if r.OldVersion != "" {
-				ver = " " + styleErrDim.Render(r.OldVersion)
-			}
-			line := fmt.Sprintf("%s%s %s%s", indent, tag, styleBold.Render(r.Name), ver)
-			lines = append(lines, wrapLines(line, width, contIndent)...)
-			shown++
-		}
-	}
-	if total > shown {
-		lines = append(lines, styleDim.Render(fmt.Sprintf("%s… +%d more package changes", indent, total-shown)))
-	}
-	if metrics := formatClosureMetrics(d, indent); len(metrics) > 0 {
 		if len(lines) > 0 {
 			lines = append(lines, "")
 		}
-		lines = append(lines, metrics...)
+		lines = append(lines, indent+styleBold.Render(g.title)+" "+styleDim.Render(fmt.Sprintf("(%d)", len(g.items))))
+		for _, pc := range g.items {
+			lines = append(lines, wrapLines(indent+formatDixRow(pc, nameW), width, contIndent)...)
+		}
+	}
+
+	if hasMetrics {
+		if len(lines) > 0 {
+			lines = append(lines, "")
+		}
+		lines = append(lines, formatClosureMetrics(d, indent)...)
+	}
+	if d.Hidden > 0 {
+		lines = append(lines, "", indent+styleBold.Render("NOTE")+styleDim.Render(fmt.Sprintf(": %d hidden (size-only changes under 1 MiB)", d.Hidden)))
 	}
 	return lines
 }
 
-// formatVersionDiff highlights any shared prefix in yellow and the changed suffix in red/green (like dix).
+func dixStatus(pc protocol.PackageChange) string {
+	switch firstNonEmpty(pc.Status, legacyStatus(pc)) {
+	case "upgraded":
+		return dixCyan.Bold(true).Render("U")
+	case "downgraded":
+		return dixMagenta.Bold(true).Render("D")
+	case "added":
+		return dixGreen.Bold(true).Render("A")
+	case "removed":
+		return dixRed.Bold(true).Render("R")
+	default:
+		return dixYellow.Bold(true).Render("C")
+	}
+}
+
+// legacyStatus infers a status for diffs from coordinators/agents that predate dix-style fields.
+func legacyStatus(pc protocol.PackageChange) string {
+	switch {
+	case pc.OldVersion == "" && pc.NewVersion != "":
+		return "added"
+	case pc.NewVersion == "" && pc.OldVersion != "":
+		return "removed"
+	}
+	return "changed"
+}
+
+func dixSelection(sel string) string {
+	switch sel {
+	case "selected":
+		return styleBold.Render("*")
+	case "newly_selected":
+		return styleBold.Render("+")
+	case "newly_unselected":
+		return "-"
+	default:
+		return "."
+	}
+}
+
+func formatDixRow(pc protocol.PackageChange, nameW int) string {
+	name := fmt.Sprintf("%-*s", nameW, pc.Name)
+	if pc.Selection == "unselected" || pc.Selection == "newly_unselected" {
+		name = styleDim.Render(name)
+	}
+	row := "[" + dixStatus(pc) + dixSelection(pc.Selection) + "] " + name
+
+	versions := pc.Versions
+	if versions == nil && (pc.OldVersion != "" || pc.NewVersion != "") {
+		versions = []protocol.VersionDiff{{Old: pc.OldVersion, New: pc.NewVersion, OldCount: boolCount(pc.OldVersion != ""), NewCount: boolCount(pc.NewVersion != "")}}
+	}
+	oldStr, newStr := formatDixVersions(versions, pc.Omitted)
+
+	size := ""
+	if pc.SizeDelta > dixSizeNoise {
+		size = dixCyan.Render("+" + formatBytes(pc.SizeDelta))
+	} else if pc.SizeDelta < -dixSizeNoise {
+		size = dixMagenta.Render(formatSignedBytes(pc.SizeDelta))
+	}
+
+	ver := oldStr
+	if oldStr != "" && newStr != "" {
+		ver += " -> "
+	}
+	ver += newStr
+	switch {
+	case ver != "" && size != "":
+		return row + ver + ", " + size
+	case ver != "":
+		return row + ver
+	default:
+		return row + size
+	}
+}
+
+func boolCount(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func formatDixVersions(diffs []protocol.VersionDiff, omitted bool) (string, string) {
+	var olds, news []string
+	for _, d := range diffs {
+		switch {
+		case d.OldCount == 0:
+			news = append(news, dixVersion(d.New, dixGreen)+dixAmount(d.NewCount, dixGreen))
+		case d.NewCount == 0:
+			olds = append(olds, dixVersion(d.Old, dixRed)+dixAmount(d.OldCount, dixRed))
+		case d.Old == d.New:
+			olds = append(olds, dixVersion(d.Old, dixYellow)+dixAmount(d.OldCount, dixRed))
+			news = append(news, dixVersion(d.New, dixYellow)+dixAmount(d.NewCount, dixGreen))
+		default:
+			o, n := formatVersionDiff(d.Old, d.New)
+			oa, na := dixAmount(d.OldCount, dixYellow), dixAmount(d.NewCount, dixYellow)
+			if d.OldCount != d.NewCount {
+				oa, na = dixAmount(d.OldCount, dixRed), dixAmount(d.NewCount, dixGreen)
+			}
+			olds = append(olds, o+oa)
+			news = append(news, n+na)
+		}
+	}
+	if omitted {
+		u := dixBlueIt.Render("<unchanged>")
+		olds = append(olds, u)
+		news = append(news, u)
+	}
+	return strings.Join(olds, ", "), strings.Join(news, ", ")
+}
+
+func dixVersion(v string, st lipgloss.Style) string {
+	if v == "" {
+		return st.Render("<none>")
+	}
+	var b strings.Builder
+	for _, p := range nix.VersionPieces(v) {
+		if p.Sep {
+			b.WriteString(p.Text)
+		} else {
+			b.WriteString(st.Render(p.Text))
+		}
+	}
+	return b.String()
+}
+
+func dixAmount(n int, st lipgloss.Style) string {
+	if n <= 1 {
+		return ""
+	}
+	return " ×" + st.Render(fmt.Sprint(n))
+}
+
+// formatVersionDiff colors two versions like dix: shared leading and trailing
+// components yellow, differing components red (old) and green (new), with a
+// character-level split inside a changed component.
 func formatVersionDiff(oldVer, newVer string) (string, string) {
+	if oldVer == "" || newVer == "" {
+		return dixVersion(oldVer, dixRed), dixVersion(newVer, dixGreen)
+	}
+	op, np := nix.VersionPieces(oldVer), nix.VersionPieces(newVer)
 	prefix := 0
-	limit := min(len(oldVer), len(newVer))
-	for prefix < limit && oldVer[prefix] == newVer[prefix] {
+	for prefix < min(len(op), len(np)) && op[prefix] == np[prefix] {
 		prefix++
 	}
-	if prefix > 0 {
-		shared := styleWarn.Render(oldVer[:prefix])
-		return shared + styleErrDim.Render(oldVer[prefix:]), shared + styleOK.Render(newVer[prefix:])
+	suffix := 0
+	for suffix < min(len(op), len(np))-prefix && op[len(op)-1-suffix] == np[len(np)-1-suffix] {
+		suffix++
 	}
-	return styleErrDim.Render(oldVer), styleOK.Render(newVer)
+
+	var ob, nb strings.Builder
+	piece := func(b *strings.Builder, p nix.VersionPiece, st lipgloss.Style) {
+		if p.Sep {
+			b.WriteString(p.Text)
+		} else {
+			b.WriteString(st.Render(p.Text))
+		}
+	}
+	for _, p := range op[:prefix] {
+		piece(&ob, p, dixYellow)
+		piece(&nb, p, dixYellow)
+	}
+	oMid, nMid := op[prefix:len(op)-suffix], np[prefix:len(np)-suffix]
+	for i := range max(len(oMid), len(nMid)) {
+		switch {
+		case i >= len(nMid):
+			piece(&ob, oMid[i], dixRed)
+		case i >= len(oMid):
+			piece(&nb, nMid[i], dixGreen)
+		case oMid[i] == nMid[i]:
+			piece(&ob, oMid[i], dixYellow)
+			piece(&nb, nMid[i], dixYellow)
+		case oMid[i].Sep || nMid[i].Sep:
+			piece(&ob, oMid[i], dixRed)
+			piece(&nb, nMid[i], dixGreen)
+		default:
+			o, n := charDiff(oMid[i].Text, nMid[i].Text)
+			ob.WriteString(o)
+			nb.WriteString(n)
+		}
+	}
+	for _, p := range op[len(op)-suffix:] {
+		piece(&ob, p, dixYellow)
+		piece(&nb, p, dixYellow)
+	}
+	return ob.String(), nb.String()
+}
+
+// charDiff splits a changed component at its first differing character:
+// the shared head stays yellow, the rest goes red/green. Long, wholly
+// different components (hashes) are shown whole.
+func charDiff(o, n string) (string, string) {
+	i := 0
+	for i < min(len(o), len(n)) && o[i] == n[i] {
+		i++
+	}
+	if i == 0 {
+		return dixRed.Render(o), dixGreen.Render(n)
+	}
+	head := dixYellow.Render(o[:i])
+	return head + dixRed.Render(o[i:]), head + dixGreen.Render(n[i:])
 }
 
 func formatClosureMetrics(d *protocol.ClosureDiff, indent string) []string {
 	var lines []string
 	if d.FromPaths > 0 || d.ToPaths > 0 {
-		delta := ""
-		if d.AddedPaths > 0 || d.RemovedPaths > 0 {
-			delta = fmt.Sprintf(" (%s, %s)",
-				styleOK.Render(fmt.Sprintf("+%d", d.AddedPaths)),
-				styleErrDim.Render(fmt.Sprintf("-%d", d.RemovedPaths)),
-			)
-		}
-		lines = append(lines, fmt.Sprintf("%sPATHS: %s → %s%s",
+		lines = append(lines, fmt.Sprintf("%s%s: %s -> %s (%s, %s)",
 			indent,
-			styleErrDim.Render(fmt.Sprintf("%d", d.FromPaths)),
-			styleOK.Render(fmt.Sprintf("%d", d.ToPaths)),
-			delta,
+			styleBold.Render("PATHS"),
+			dixRed.Render(fmt.Sprint(d.FromPaths)),
+			dixGreen.Render(fmt.Sprint(d.ToPaths)),
+			dixGreen.Render(fmt.Sprintf("+%d", d.AddedPaths)),
+			dixRed.Render(fmt.Sprintf("-%d", d.RemovedPaths)),
 		))
 	}
 	if d.FromBytes > 0 || d.ToBytes > 0 {
-		lines = append(lines, fmt.Sprintf("%sSIZE: %s → %s",
-			indent,
-			styleErrDim.Render(formatBytes(d.FromBytes)),
-			styleOK.Render(formatBytes(d.ToBytes)),
-		))
 		delta := d.ToBytes - d.FromBytes
-		diffStyle := styleOK
-		if delta < 0 {
-			diffStyle = styleErrDim
+		var deltaStr string
+		switch {
+		case delta > 0:
+			deltaStr = "+" + dixGreen.Render(formatBytes(delta))
+		case delta < 0:
+			deltaStr = dixRed.Render(formatSignedBytes(delta))
+		default:
+			deltaStr = formatBytes(0)
 		}
-		lines = append(lines, fmt.Sprintf("%sDIFF: %s",
+		lines = append(lines, fmt.Sprintf("%s%s: %s -> %s (%s)",
 			indent,
-			diffStyle.Render(formatSignedBytes(delta)),
+			styleBold.Render("SIZE"),
+			dixRed.Render(formatBytes(d.FromBytes)),
+			dixGreen.Render(formatBytes(d.ToBytes)),
+			deltaStr,
 		))
 	}
 	return lines

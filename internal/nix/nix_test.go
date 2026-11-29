@@ -1,7 +1,12 @@
 package nix
 
 import (
+	"fmt"
+	"strings"
 	"testing"
+	"time"
+
+	"tangled.org/dunkirk.sh/stoker/internal/protocol"
 )
 
 func TestValidateStorePath(t *testing.T) {
@@ -99,42 +104,129 @@ func TestComputeClosureDiff(t *testing.T) {
 }
 
 func TestLogTrackerInternalJSON(t *testing.T) {
+	now := time.Unix(1000, 0)
 	tr := NewLogTracker()
+	tr.now = func() time.Time { return now }
 
-	// Real Nix internal-json emits actBuilds (104) as the parent for resProgress (105).
 	tr.ParseEvent(`@nix {"action":"start","id":1,"type":104,"text":""}`)
 	ev, ok := tr.ParseEvent(`@nix {"action":"result","id":1,"type":105,"fields":[1,4,1,0]}`)
 	if !ok || ev.Stats == nil || ev.Stats.Done != 1 || ev.Stats.Expected != 4 || ev.Stats.Running != 1 {
 		t.Fatalf("resProgress: ok=%v stats=%+v", ok, ev.Stats)
 	}
 
-	ev, ok = tr.ParseEvent(`@nix {"action":"start","id":10,"type":105,"fields":["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-stoker-0.1.drv",""],"text":"building '/nix/store/0123456789abcdfghijklmnpqrsvwxyz-stoker-0.1.drv'"}`)
-	if !ok || ev.Line != "↑ 1/4  building stoker-0.1" {
-		t.Fatalf("start build: ok=%v line=%q", ok, ev.Line)
+	ev, ok = tr.ParseEvent(`@nix {"action":"start","id":10,"type":105,"fields":["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-stoker-0.1.drv","ssh-ng://root@beef",1,1],"text":"building"}`)
+	if !ok || ev.Line != "building stoker-0.1" || ev.Active == nil || len(*ev.Active) != 1 {
+		t.Fatalf("start build: ok=%v line=%q active=%+v", ok, ev.Line, ev.Active)
 	}
-	if ev.Active == nil || len(*ev.Active) != 1 || (*ev.Active)[0].Name != "stoker-0.1" {
-		t.Fatalf("expected active build snapshot, got %+v", ev.Active)
+	if a := (*ev.Active)[0]; a.Name != "stoker-0.1" || a.Host != "beef" || a.Kind != "build" {
+		t.Fatalf("unexpected build activity: %+v", a)
 	}
 
-	ev, ok = tr.ParseEvent(`@nix {"action":"result","id":10,"type":104,"fields":["buildPhase"]}`)
-	if !ok || ev.Line != "↑ 1/4  building stoker-0.1 (buildPhase)" {
-		t.Fatalf("setPhase: ok=%v line=%q", ok, ev.Line)
-	}
-	if ev.Active == nil || len(*ev.Active) != 1 || (*ev.Active)[0].Phase != "buildPhase" {
-		t.Fatalf("expected buildPhase in active snapshot, got %+v", ev.Active)
+	now = now.Add(3 * time.Second)
+	ev, _ = tr.ParseEvent(`@nix {"action":"result","id":10,"type":104,"fields":["buildPhase"]}`)
+	if a := (*ev.Active)[0]; a.Phase != "buildPhase" || a.ElapsedMS != 3000 {
+		t.Fatalf("setPhase: %+v", a)
 	}
 
 	if _, ok := tr.ParseEvent(`@nix {"action":"result","id":10,"type":101,"fields":["noisy compiler output"]}`); ok {
 		t.Fatalf("expected raw build log line to be suppressed")
 	}
 
-	ev, ok = tr.ParseEvent(`@nix {"action":"stop","id":10}`)
-	if !ok || ev.Active == nil || len(*ev.Active) != 0 {
-		t.Fatalf("expected stop to emit empty active snapshot, got ok=%v active=%+v", ok, ev.Active)
+	// Substitution: CopyPath (100) from a cache into the local store, with byte progress.
+	tr.ParseEvent(`@nix {"action":"start","id":20,"type":100,"fields":["/nix/store/1123456789abcdfghijklmnpqrsvwxyz-curl-8.10.1","https://cache.nixos.org","local"]}`)
+	now = now.Add(time.Second)
+	ev, ok = tr.ParseEvent(`@nix {"action":"result","id":20,"type":105,"fields":[512,2048,0,0]}`)
+	if !ok {
+		t.Fatalf("expected byte progress update")
+	}
+	var fetch protocol.ActiveBuild
+	for _, a := range *ev.Active {
+		if a.Kind == "fetch" {
+			fetch = a
+		}
+	}
+	if fetch.Name != "curl-8.10.1" || fetch.Host != "cache.nixos.org" || fetch.BytesDone != 512 || fetch.BytesExp != 2048 {
+		t.Fatalf("unexpected fetch: %+v", fetch)
+	}
+	// QueryPathInfo (109) must not be mistaken for a download.
+	if _, ok := tr.ParseEvent(`@nix {"action":"start","id":21,"type":109,"fields":["/nix/store/2123456789abcdfghijklmnpqrsvwxyz-x-1","https://cache.nixos.org"]}`); ok {
+		t.Fatalf("query path info should not produce an update")
 	}
 
+	ev, _ = tr.ParseEvent(`@nix {"action":"stop","id":20}`)
+	if s := ev.Stats; s == nil || s.FetchDone != 1 || s.FetchRunning != 0 {
+		t.Fatalf("fetch stop stats: %+v", ev.Stats)
+	}
+
+	ev, ok = tr.ParseEvent(`@nix {"action":"msg","level":0,"msg":"\u001b[31;1merror:\u001b[0m builder for '/nix/store/0123456789abcdfghijklmnpqrsvwxyz-stoker-0.1.drv' failed with exit code 1;\n       last 10 log lines:\n       > boom"}`)
+	if !ok || !strings.Contains(ev.Line, "last 10 log lines") {
+		t.Fatalf("expected full multi-line error, got %q", ev.Line)
+	}
+	var failed bool
+	for _, a := range *ev.Active {
+		if a.Name == "stoker-0.1" && a.Status == "failed" && a.Phase == "buildPhase" {
+			failed = true
+		}
+	}
+	if !failed {
+		t.Fatalf("expected stoker-0.1 marked failed: %+v", *ev.Active)
+	}
+	if _, ok := tr.ParseEvent(`@nix {"action":"msg","level":0,"msg":"error: 1 dependencies of derivation '/nix/store/x-system.drv' failed to build"}`); ok {
+		t.Fatalf("dependency cascade errors should be dropped")
+	}
 	if tr.BuiltCount() != 1 {
 		t.Fatalf("BuiltCount = %d, want 1", tr.BuiltCount())
+	}
+}
+
+func TestVersionOrdering(t *testing.T) {
+	cases := []struct {
+		a, b string
+		ord  int
+		ok   bool
+	}{
+		{"8.9.0", "8.10.1", -1, true},
+		{"1.0", "1.0-rc1", 1, true},
+		{"1.0", "1.0-unstable-2026-01-25", -1, true},
+		{"cb6d61e", "4f212c2", 0, false},
+		{"6.12.1", "6.12.1", 0, true},
+	}
+	for _, c := range cases {
+		ord, ok := versionOrdering(c.a, c.b)
+		if ord != c.ord || ok != c.ok {
+			t.Errorf("versionOrdering(%q, %q) = (%d, %v), want (%d, %v)", c.a, c.b, ord, ok, c.ord, c.ok)
+		}
+	}
+}
+
+func TestClosureDiffDixDetail(t *testing.T) {
+	h := func(i int, name string) string { return fmt.Sprintf("/nix/store/%032d-%s", i, name) }
+	from := []PathInfo{
+		{Path: h(1, "system-path"), References: []string{h(2, "curl-8.9.0")}},
+		{Path: h(2, "curl-8.9.0"), NarSize: 1000},
+		{Path: h(3, "openssl-3.0.14"), NarSize: 5 << 20},
+		{Path: h(4, "glibc-2.40"), NarSize: 100},
+	}
+	to := []PathInfo{
+		{Path: h(11, "system-path"), References: []string{h(12, "curl-8.10.1"), h(14, "glibc-2.40")}},
+		{Path: h(12, "curl-8.10.1"), NarSize: 50000},
+		{Path: h(13, "openssl-3.0.14"), NarSize: 7 << 20},
+		{Path: h(14, "glibc-2.40"), NarSize: 100},
+		{Path: h(15, "glibc-2.40"), NarSize: 100},
+	}
+	d := ComputeClosureDiffWithSizes(from, to)
+	byName := map[string]protocol.PackageChange{}
+	for _, pc := range d.Updated {
+		byName[pc.Name] = pc
+	}
+	if c := byName["curl"]; c.Status != "upgraded" || c.Selection != "selected" || c.SizeDelta != 49000 {
+		t.Fatalf("curl: %+v", c)
+	}
+	if o := byName["openssl"]; o.Status != "changed" || len(o.Versions) != 0 || o.SizeDelta != 2<<20 {
+		t.Fatalf("openssl size-only change: %+v", o)
+	}
+	if g := byName["glibc"]; g.Selection != "newly_selected" || len(g.Versions) != 1 || g.Versions[0].OldCount != 1 || g.Versions[0].NewCount != 2 {
+		t.Fatalf("glibc amount change: %+v", g)
 	}
 }
 

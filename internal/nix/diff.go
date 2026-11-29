@@ -5,16 +5,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 
 	"tangled.org/dunkirk.sh/stoker/internal/protocol"
 )
 
-// PathInfo holds one store path and its NAR size from `nix path-info -r -s --json`.
+// PathInfo holds one store path, its NAR size, and its direct references from
+// `nix path-info -r -s --json`.
 type PathInfo struct {
-	Path    string `json:"path"`
-	NarSize int64  `json:"narSize"`
+	Path       string   `json:"path"`
+	NarSize    int64    `json:"narSize"`
+	References []string `json:"references,omitempty"`
 }
 
 // ParsePathInfoJSON supports both Nix <2.19 / Lix JSON arrays and Nix >=2.19 JSON maps.
@@ -31,43 +33,96 @@ func ParsePathInfoJSON(data []byte) ([]PathInfo, error) {
 		return list, nil
 	}
 	var m map[string]struct {
-		NarSize int64 `json:"narSize"`
+		NarSize    int64    `json:"narSize"`
+		References []string `json:"references"`
 	}
 	if err := json.Unmarshal(trimmed, &m); err != nil {
 		return nil, fmt.Errorf("decode path-info map: %w", err)
 	}
 	out := make([]PathInfo, 0, len(m))
 	for p, entry := range m {
-		out = append(out, PathInfo{Path: p, NarSize: entry.NarSize})
+		out = append(out, PathInfo{Path: p, NarSize: entry.NarSize, References: entry.References})
 	}
 	return out, nil
 }
 
-// ComputeClosureDiffWithSizes compares two closures including path counts and NAR sizes.
+// dix thresholds: per-package size deltas at or below sizeNoise are not shown,
+// and packages whose versions did not change are only listed from sizeShow up.
+const (
+	sizeNoise = 8 * 1024
+	sizeShow  = 1024 * 1024
+)
+
+type pkgSide struct {
+	versions map[string]int
+	size     int64
+	selected bool
+}
+
+// indexClosure groups a closure by package name. Packages directly referenced
+// by the system's `system-path` (environment.systemPackages) are "selected",
+// matching dix.
+func indexClosure(info []PathInfo) map[string]*pkgSide {
+	selected := map[string]bool{}
+	for _, p := range info {
+		if name, _ := SplitStoreName(p.Path); name != "system-path" {
+			continue
+		}
+		for _, ref := range p.References {
+			if ref == p.Path {
+				continue
+			}
+			if !strings.HasPrefix(ref, "/") {
+				ref = "/nix/store/" + ref
+			}
+			if n, _ := SplitStoreName(ref); n != "" {
+				selected[n] = true
+			}
+		}
+	}
+	out := make(map[string]*pkgSide)
+	seen := make(map[string]struct{}, len(info))
+	for _, p := range info {
+		if _, dup := seen[p.Path]; dup {
+			continue
+		}
+		seen[p.Path] = struct{}{}
+		name, ver := SplitStoreName(p.Path)
+		if name == "" {
+			continue
+		}
+		side := out[name]
+		if side == nil {
+			side = &pkgSide{versions: map[string]int{}, selected: selected[name]}
+			out[name] = side
+		}
+		side.versions[ver]++
+		side.size += p.NarSize
+	}
+	return out
+}
+
+func pathTotals(info []PathInfo) (map[string]struct{}, int64) {
+	set := make(map[string]struct{}, len(info))
+	var bytes int64
+	for _, p := range info {
+		if _, dup := set[p.Path]; !dup {
+			set[p.Path] = struct{}{}
+			bytes += p.NarSize
+		}
+	}
+	return set, bytes
+}
+
+// ComputeClosureDiffWithSizes compares two closures dix-style: per-package
+// version changes with upgrade/downgrade classification, selection markers,
+// per-package size deltas, and closure path/size totals.
 func ComputeClosureDiffWithSizes(fromInfo, toInfo []PathInfo) *protocol.ClosureDiff {
-	fromPaths := make([]string, len(fromInfo))
-	fromSet := make(map[string]struct{}, len(fromInfo))
-	var fromBytes int64
-	for i, p := range fromInfo {
-		fromPaths[i] = p.Path
-		fromSet[p.Path] = struct{}{}
-		fromBytes += p.NarSize
-	}
-
-	toPaths := make([]string, len(toInfo))
-	toSet := make(map[string]struct{}, len(toInfo))
-	var toBytes int64
-	for i, p := range toInfo {
-		toPaths[i] = p.Path
-		toSet[p.Path] = struct{}{}
-		toBytes += p.NarSize
-	}
-
-	diff := ComputeClosureDiff(fromPaths, toPaths)
-	diff.FromPaths = len(fromSet)
-	diff.ToPaths = len(toSet)
-	diff.FromBytes = fromBytes
-	diff.ToBytes = toBytes
+	diff := &protocol.ClosureDiff{}
+	fromSet, fromBytes := pathTotals(fromInfo)
+	toSet, toBytes := pathTotals(toInfo)
+	diff.FromPaths, diff.ToPaths = len(fromSet), len(toSet)
+	diff.FromBytes, diff.ToBytes = fromBytes, toBytes
 	for p := range toSet {
 		if _, ok := fromSet[p]; !ok {
 			diff.AddedPaths++
@@ -78,74 +133,171 @@ func ComputeClosureDiffWithSizes(fromInfo, toInfo []PathInfo) *protocol.ClosureD
 			diff.RemovedPaths++
 		}
 	}
-	return diff
-}
 
-// ComputeClosureDiff compares two lists of store paths into added/removed/updated packages.
-func ComputeClosureDiff(fromPaths, toPaths []string) *protocol.ClosureDiff {
-	fromPkgs := indexPackages(fromPaths)
-	toPkgs := indexPackages(toPaths)
-
-	diff := &protocol.ClosureDiff{}
-
-	for name, toVersions := range toPkgs {
-		fromVersions, existed := fromPkgs[name]
-		if !existed {
-			diff.Added = append(diff.Added, protocol.PackageChange{
-				Name:       name,
-				NewVersion: strings.Join(toVersions, ", "),
-			})
-			continue
-		}
-		oldStr := strings.Join(fromVersions, ", ")
-		newStr := strings.Join(toVersions, ", ")
-		if oldStr != newStr {
-			diff.Updated = append(diff.Updated, protocol.PackageChange{
-				Name:       name,
-				OldVersion: oldStr,
-				NewVersion: newStr,
-			})
-		}
+	fromPkgs, toPkgs := indexClosure(fromInfo), indexClosure(toInfo)
+	names := make(map[string]struct{}, len(fromPkgs)+len(toPkgs))
+	for n := range fromPkgs {
+		names[n] = struct{}{}
 	}
-	for name, fromVersions := range fromPkgs {
-		if _, exists := toPkgs[name]; !exists {
-			diff.Removed = append(diff.Removed, protocol.PackageChange{
-				Name:       name,
-				OldVersion: strings.Join(fromVersions, ", "),
-			})
-		}
+	for n := range toPkgs {
+		names[n] = struct{}{}
 	}
 
-	sort.Slice(diff.Added, func(i, j int) bool { return diff.Added[i].Name < diff.Added[j].Name })
-	sort.Slice(diff.Removed, func(i, j int) bool { return diff.Removed[i].Name < diff.Removed[j].Name })
-	sort.Slice(diff.Updated, func(i, j int) bool { return diff.Updated[i].Name < diff.Updated[j].Name })
+	for name := range names {
+		old, cur := fromPkgs[name], toPkgs[name]
+		pc := protocol.PackageChange{Name: name, Selection: selection(old, cur)}
+		switch {
+		case old == nil:
+			pc.Status = "added"
+			pc.SizeDelta = cur.size
+			for _, v := range sortedVersions(cur.versions) {
+				pc.Versions = append(pc.Versions, protocol.VersionDiff{New: v, NewCount: cur.versions[v]})
+			}
+			pc.NewVersion = joinVersions(cur.versions)
+			diff.Added = append(diff.Added, pc)
+		case cur == nil:
+			pc.Status = "removed"
+			pc.SizeDelta = -old.size
+			for _, v := range sortedVersions(old.versions) {
+				pc.Versions = append(pc.Versions, protocol.VersionDiff{Old: v, OldCount: old.versions[v]})
+			}
+			pc.OldVersion = joinVersions(old.versions)
+			diff.Removed = append(diff.Removed, pc)
+		default:
+			pc.SizeDelta = cur.size - old.size
+			pc.Versions, pc.Omitted = matchVersions(old.versions, cur.versions)
+			absDelta := max(pc.SizeDelta, -pc.SizeDelta)
+			if len(pc.Versions) == 0 {
+				if absDelta >= sizeShow {
+					pc.Status = "changed"
+					diff.Updated = append(diff.Updated, pc)
+				} else if absDelta > sizeNoise {
+					diff.Hidden++
+				}
+				continue
+			}
+			pc.Status = changeStatus(pc.Versions)
+			pc.OldVersion, pc.NewVersion = joinVersions(old.versions), joinVersions(cur.versions)
+			diff.Updated = append(diff.Updated, pc)
+		}
+	}
 
+	byName := func(a, b protocol.PackageChange) int { return strings.Compare(a.Name, b.Name) }
+	slices.SortFunc(diff.Added, byName)
+	slices.SortFunc(diff.Removed, byName)
+	slices.SortFunc(diff.Updated, byName)
 	diff.Summary = formatDiffSummary(diff)
 	return diff
 }
 
-func indexPackages(paths []string) map[string][]string {
-	sets := make(map[string]map[string]struct{})
-	for _, p := range paths {
-		name, ver := SplitStoreName(p)
-		if name == "" {
-			continue
+// ComputeClosureDiff compares two lists of store paths without size information.
+func ComputeClosureDiff(fromPaths, toPaths []string) *protocol.ClosureDiff {
+	toInfo := func(paths []string) []PathInfo {
+		out := make([]PathInfo, len(paths))
+		for i, p := range paths {
+			out[i] = PathInfo{Path: p}
 		}
-		if sets[name] == nil {
-			sets[name] = make(map[string]struct{})
-		}
-		sets[name][ver] = struct{}{}
+		return out
 	}
-	out := make(map[string][]string, len(sets))
-	for name, vset := range sets {
-		vers := make([]string, 0, len(vset))
-		for v := range vset {
-			vers = append(vers, v)
+	return ComputeClosureDiffWithSizes(toInfo(fromPaths), toInfo(toPaths))
+}
+
+func selection(old, cur *pkgSide) string {
+	wasSel, isSel := old != nil && old.selected, cur != nil && cur.selected
+	switch {
+	case old == nil || cur == nil:
+		if wasSel || isSel {
+			return "selected"
 		}
-		sort.Strings(vers)
-		out[name] = vers
+		return "unselected"
+	case wasSel && isSel:
+		return "selected"
+	case isSel:
+		return "newly_selected"
+	case wasSel:
+		return "newly_unselected"
+	default:
+		return "unselected"
 	}
-	return out
+}
+
+func sortedVersions(m map[string]int) []string {
+	vs := make([]string, 0, len(m))
+	for v := range m {
+		vs = append(vs, v)
+	}
+	slices.SortFunc(vs, CompareVersions)
+	return vs
+}
+
+func joinVersions(m map[string]int) string {
+	return strings.Join(sortedVersions(m), ", ")
+}
+
+// matchVersions pairs versions that exist only on one side (in version order)
+// and records count-only changes. omitted reports identical shared versions.
+func matchVersions(old, cur map[string]int) (diffs []protocol.VersionDiff, omitted bool) {
+	var oldOnly, newOnly, amount []string
+	for _, v := range sortedVersions(old) {
+		n, ok := cur[v]
+		switch {
+		case !ok:
+			oldOnly = append(oldOnly, v)
+		case n != old[v]:
+			amount = append(amount, v)
+		default:
+			omitted = true
+		}
+	}
+	for _, v := range sortedVersions(cur) {
+		if _, ok := old[v]; !ok {
+			newOnly = append(newOnly, v)
+		}
+	}
+	for i := range max(len(oldOnly), len(newOnly)) {
+		var d protocol.VersionDiff
+		if i < len(oldOnly) {
+			d.Old, d.OldCount = oldOnly[i], old[oldOnly[i]]
+		}
+		if i < len(newOnly) {
+			d.New, d.NewCount = newOnly[i], cur[newOnly[i]]
+		}
+		diffs = append(diffs, d)
+	}
+	for _, v := range amount {
+		diffs = append(diffs, protocol.VersionDiff{Old: v, New: v, OldCount: old[v], NewCount: cur[v]})
+	}
+	if len(diffs) == 0 {
+		omitted = false
+	}
+	return diffs, omitted
+}
+
+func changeStatus(diffs []protocol.VersionDiff) string {
+	var up, down bool
+	for _, d := range diffs {
+		switch {
+		case d.OldCount == 0:
+			up = true
+		case d.NewCount == 0:
+			down = true
+		case d.Old != d.New:
+			if ord, ok := versionOrdering(d.Old, d.New); ok {
+				up = up || ord < 0
+				down = down || ord > 0
+			}
+		}
+	}
+	switch {
+	case up && down:
+		return "mixed"
+	case up:
+		return "upgraded"
+	case down:
+		return "downgraded"
+	default:
+		return "changed"
+	}
 }
 
 // SplitStoreName splits "/nix/store/<32hash>-foo-bar-1.2.3" into ("foo-bar", "1.2.3").
@@ -191,8 +343,12 @@ func formatDiffSummary(d *protocol.ClosureDiff) string {
 	var parts []string
 	for i, u := range d.Updated {
 		if i >= 5 {
-			parts = append(parts, fmt.Sprintf("... +%d more updated", len(d.Updated)-i))
+			parts = append(parts, fmt.Sprintf("... +%d more changed", len(d.Updated)-i))
 			break
+		}
+		if u.OldVersion == "" && u.NewVersion == "" {
+			parts = append(parts, u.Name)
+			continue
 		}
 		parts = append(parts, fmt.Sprintf("%s: %s -> %s", u.Name, u.OldVersion, u.NewVersion))
 	}

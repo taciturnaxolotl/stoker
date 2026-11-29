@@ -3,26 +3,34 @@ package nix
 import (
 	"cmp"
 	"encoding/json"
-	"fmt"
+	"net/url"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"tangled.org/dunkirk.sh/stoker/internal/protocol"
 )
 
-// Nix internal-json activity and result type codes (from nix/src/libutil/logging.hh).
+// Nix internal-json activity and result type codes (nix/src/libutil/include/nix/util/logging.hh).
 const (
+	actCopyPath   = 100
 	actCopyPaths  = 103
 	actBuilds     = 104
 	actBuild      = 105
-	actCopyPath   = 106
-	actSubstitute = 109
+	actSubstitute = 108
 
 	resBuildLogLine = 101
 	resSetPhase     = 104
 	resProgress     = 105
 )
+
+// recentFinished caps how many finished builds/transfers ride along in each snapshot.
+const recentFinished = 3
+
+// progressThrottle limits how often byte-level transfer progress produces an update.
+const progressThrottle = 250 * time.Millisecond
 
 type internalLogEvent struct {
 	Action string            `json:"action"`
@@ -41,72 +49,108 @@ type BuildProgress struct {
 	Stats  *protocol.BuildStats
 }
 
-// LogTracker turns `nix --log-format internal-json` stderr lines into compact,
-// nom-style progress summaries without requiring nix-output-monitor on the host.
+// LogTracker turns `nix --log-format internal-json` stderr lines into nom-style
+// activity snapshots without requiring nix-output-monitor on the host.
 type LogTracker struct {
-	builds   map[int64]*buildActivity
-	fetches  map[int64]string
+	now      func() time.Time
+	acts     map[int64]*activity
+	finished []protocol.ActiveBuild // newest last
 	builtCnt int
+	lastEmit time.Time
 
 	buildsActID    int64
 	copyPathsActID int64
 
-	buildDone, buildExpected, buildRunning int64
-	fetchDone, fetchExpected               int64
+	buildDone, buildExpected, buildRunning, buildFailed int64
+	fetchDone, fetchExpected                            int64
+	fetchesFinished                                     int64
 }
 
-type buildActivity struct {
-	name  string
-	phase string
+type activity struct {
+	kind      string
+	name      string
+	phase     string
+	host      string
+	started   time.Time
+	bytesDone int64
+	bytesExp  int64
 }
 
 func NewLogTracker() *LogTracker {
-	return &LogTracker{
-		builds:  make(map[int64]*buildActivity),
-		fetches: make(map[int64]string),
-	}
+	return &LogTracker{now: time.Now, acts: make(map[int64]*activity)}
 }
 
 func (t *LogTracker) BuiltCount() int { return t.builtCnt }
 
-// Active returns a deterministic snapshot of currently running Nix builds and fetches.
+// Active returns running builds (oldest first), then running transfers, then
+// the most recently finished or failed activities.
 func (t *LogTracker) Active() []protocol.ActiveBuild {
-	out := make([]protocol.ActiveBuild, 0, len(t.builds)+len(t.fetches))
-	for _, b := range t.builds {
-		out = append(out, protocol.ActiveBuild{Kind: "build", Name: b.name, Phase: b.phase})
+	now := t.now()
+	running := make([]*activity, 0, len(t.acts))
+	for _, a := range t.acts {
+		running = append(running, a)
 	}
-	for _, name := range t.fetches {
-		out = append(out, protocol.ActiveBuild{Kind: "fetch", Name: name})
-	}
-	slices.SortFunc(out, func(a, b protocol.ActiveBuild) int {
-		if a.Kind != b.Kind {
-			if a.Kind == "build" {
+	slices.SortFunc(running, func(a, b *activity) int {
+		if a.kind != b.kind {
+			if a.kind == "build" {
 				return -1
 			}
-			return 1
+			if b.kind == "build" {
+				return 1
+			}
 		}
-		return cmp.Compare(a.Name, b.Name)
+		return cmp.Or(a.started.Compare(b.started), cmp.Compare(a.name, b.name))
 	})
+	out := make([]protocol.ActiveBuild, 0, len(running)+len(t.finished))
+	for _, a := range running {
+		out = append(out, protocol.ActiveBuild{
+			Kind:      a.kind,
+			Name:      a.name,
+			Phase:     a.phase,
+			Host:      a.host,
+			ElapsedMS: now.Sub(a.started).Milliseconds(),
+			BytesDone: a.bytesDone,
+			BytesExp:  a.bytesExp,
+		})
+	}
+	for _, f := range slices.Backward(t.finished) {
+		out = append(out, f)
+	}
 	return out
 }
 
 // Stats returns the current build/fetch counter snapshot.
 func (t *LogTracker) Stats() *protocol.BuildStats {
-	running := t.buildRunning
-	if int64(len(t.builds)) > running {
-		running = int64(len(t.builds))
+	var runningBuilds, runningFetches int64
+	for _, a := range t.acts {
+		if a.kind == "build" {
+			runningBuilds++
+		} else {
+			runningFetches++
+		}
 	}
-	expected := max(t.buildExpected, t.buildDone+running)
-	if expected == 0 && t.fetchExpected == 0 && t.builtCnt == 0 {
+	running := max(t.buildRunning, runningBuilds)
+	expected := max(t.buildExpected, t.buildDone+running+t.buildFailed)
+	fetchDone := max(t.fetchDone, t.fetchesFinished)
+	fetchExpected := max(t.fetchExpected, fetchDone+runningFetches)
+	if expected == 0 && fetchExpected == 0 && t.builtCnt == 0 {
 		return nil
 	}
 	return &protocol.BuildStats{
 		Running:       running,
 		Done:          t.buildDone,
 		Expected:      expected,
-		FetchDone:     t.fetchDone,
-		FetchExpected: t.fetchExpected,
+		Failed:        t.buildFailed,
+		FetchRunning:  runningFetches,
+		FetchDone:     fetchDone,
+		FetchExpected: fetchExpected,
 	}
+}
+
+func (t *LogTracker) update(line string) (BuildProgress, bool) {
+	t.lastEmit = t.now()
+	s := t.Active()
+	return BuildProgress{Line: line, Active: &s, Stats: t.Stats()}, true
 }
 
 // ParseEvent consumes one stderr line and returns a BuildProgress update if the UI should refresh.
@@ -127,11 +171,6 @@ func (t *LogTracker) ParseEvent(line string) (BuildProgress, bool) {
 		return BuildProgress{}, false
 	}
 
-	snap := func() *[]protocol.ActiveBuild {
-		s := t.Active()
-		return &s
-	}
-
 	switch ev.Action {
 	case "start":
 		switch ev.Type {
@@ -141,51 +180,69 @@ func (t *LogTracker) ParseEvent(line string) (BuildProgress, bool) {
 			t.copyPathsActID = ev.ID
 		case actBuild:
 			name := extractDrvName(ev.Fields, ev.Text)
-			t.builds[ev.ID] = &buildActivity{name: name}
+			t.acts[ev.ID] = &activity{kind: "build", name: name, host: fieldHost(ev.Fields, 1), started: t.now()}
 			t.builtCnt++
-			return BuildProgress{Line: t.formatProgress("building " + name), Active: snap(), Stats: t.Stats()}, true
-		case actSubstitute, actCopyPath:
+			return t.update("building " + name)
+		case actCopyPath:
 			name := extractStoreLabel(ev.Fields, ev.Text)
-			if name != "" {
-				t.fetches[ev.ID] = name
-				return BuildProgress{Line: t.formatProgress("fetching " + name), Active: snap(), Stats: t.Stats()}, true
+			if name == "" {
+				break
 			}
+			from, to := fieldString(ev.Fields, 1), fieldString(ev.Fields, 2)
+			a := &activity{kind: "fetch", name: name, host: storeHost(from), started: t.now()}
+			if isLocalStore(from) && !isLocalStore(to) {
+				a.kind, a.host = "upload", storeHost(to)
+			}
+			t.acts[ev.ID] = a
+			verb := "fetching "
+			if a.kind == "upload" {
+				verb = "uploading "
+			}
+			return t.update(verb + name)
 		}
 
 	case "stop":
-		_, wasBuild := t.builds[ev.ID]
-		_, wasFetch := t.fetches[ev.ID]
-		delete(t.builds, ev.ID)
-		delete(t.fetches, ev.ID)
-		if wasBuild || wasFetch {
-			return BuildProgress{Line: t.formatProgress(""), Active: snap(), Stats: t.Stats()}, true
+		a, ok := t.acts[ev.ID]
+		if !ok {
+			break
 		}
+		delete(t.acts, ev.ID)
+		if a.kind != "build" {
+			t.fetchesFinished++
+		}
+		t.pushFinished(protocol.ActiveBuild{
+			Kind:      a.kind,
+			Name:      a.name,
+			Host:      a.host,
+			Status:    "done",
+			ElapsedMS: t.now().Sub(a.started).Milliseconds(),
+			BytesDone: max(a.bytesDone, a.bytesExp),
+		})
+		return t.update("")
 
 	case "result":
 		switch ev.Type {
 		case resSetPhase:
-			if act, ok := t.builds[ev.ID]; ok && len(ev.Fields) >= 1 {
-				var phase string
-				if json.Unmarshal(ev.Fields[0], &phase) == nil && phase != "" {
-					act.phase = phase
-					return BuildProgress{Line: t.formatProgress(fmt.Sprintf("building %s (%s)", act.name, phase)), Active: snap(), Stats: t.Stats()}, true
+			if a, ok := t.acts[ev.ID]; ok {
+				if phase := fieldString(ev.Fields, 0); phase != "" {
+					a.phase = phase
+					return t.update("building " + a.name + " (" + phase + ")")
 				}
 			}
 		case resProgress:
-			if len(ev.Fields) >= 2 {
-				var done, expected, running int64
-				_ = json.Unmarshal(ev.Fields[0], &done)
-				_ = json.Unmarshal(ev.Fields[1], &expected)
-				if len(ev.Fields) >= 3 {
-					_ = json.Unmarshal(ev.Fields[2], &running)
-				}
-				switch ev.ID {
-				case t.buildsActID:
-					t.buildDone, t.buildExpected, t.buildRunning = done, expected, running
-					return BuildProgress{Stats: t.Stats()}, true
-				case t.copyPathsActID:
-					t.fetchDone, t.fetchExpected = done, expected
-					return BuildProgress{Stats: t.Stats()}, true
+			done, expected, running, failed := fieldInt(ev.Fields, 0), fieldInt(ev.Fields, 1), fieldInt(ev.Fields, 2), fieldInt(ev.Fields, 3)
+			switch ev.ID {
+			case t.buildsActID:
+				t.buildDone, t.buildExpected, t.buildRunning, t.buildFailed = done, expected, running, failed
+				return BuildProgress{Stats: t.Stats()}, true
+			case t.copyPathsActID:
+				t.fetchDone, t.fetchExpected = done, expected
+				return BuildProgress{Stats: t.Stats()}, true
+			}
+			if a, ok := t.acts[ev.ID]; ok && a.kind != "build" {
+				a.bytesDone, a.bytesExp = done, expected
+				if t.now().Sub(t.lastEmit) >= progressThrottle {
+					return t.update("")
 				}
 			}
 		case resBuildLogLine:
@@ -193,14 +250,70 @@ func (t *LogTracker) ParseEvent(line string) (BuildProgress, bool) {
 		}
 
 	case "msg":
-		if ev.Level <= 1 && ev.Msg != "" {
-			first, _, _ := strings.Cut(strings.TrimSpace(ev.Msg), "\n")
-			if first != "" && !isNoisyGitLine(first) {
-				return BuildProgress{Line: first}, true
+		msg := strings.TrimSpace(ev.Msg)
+		if msg == "" || ev.Level > 1 {
+			break
+		}
+		if ev.Level == 0 {
+			// Like nom, drop cascade noise; the root failure already explains it.
+			if strings.Contains(msg, "dependencies of derivation") {
+				break
 			}
+			if name := failedDrvName(msg); name != "" {
+				t.markFailed(name)
+				p, _ := t.update(msg)
+				return p, true
+			}
+			return BuildProgress{Line: msg}, true
+		}
+		first, _, _ := strings.Cut(msg, "\n")
+		if !isNoisyGitLine(first) {
+			return BuildProgress{Line: first}, true
 		}
 	}
 	return BuildProgress{}, false
+}
+
+func (t *LogTracker) pushFinished(f protocol.ActiveBuild) {
+	t.finished = append(t.finished, f)
+	// Failed entries are sticky; trim the oldest successful ones first.
+	for len(t.finished) > recentFinished {
+		idx := slices.IndexFunc(t.finished, func(b protocol.ActiveBuild) bool { return b.Status != "failed" })
+		if idx < 0 {
+			idx = 0
+		}
+		t.finished = slices.Delete(t.finished, idx, idx+1)
+	}
+}
+
+func (t *LogTracker) markFailed(name string) {
+	for id, a := range t.acts {
+		if a.kind == "build" && a.name == name {
+			delete(t.acts, id)
+			t.pushFinished(protocol.ActiveBuild{Kind: "build", Name: name, Host: a.host, Phase: a.phase, Status: "failed", ElapsedMS: t.now().Sub(a.started).Milliseconds()})
+			return
+		}
+	}
+	for i := range t.finished {
+		if t.finished[i].Kind == "build" && t.finished[i].Name == name {
+			t.finished[i].Status = "failed"
+			return
+		}
+	}
+	t.pushFinished(protocol.ActiveBuild{Kind: "build", Name: name, Status: "failed"})
+}
+
+var (
+	failedDrvRe = regexp.MustCompile(`(?:builder for|build of) '(/nix/store/[^']+\.drv)'[^\n]*failed|Cannot build '(/nix/store/[^']+\.drv)'`)
+	ansiRe      = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+)
+
+func failedDrvName(msg string) string {
+	m := failedDrvRe.FindStringSubmatch(ansiRe.ReplaceAllString(msg, ""))
+	if m == nil {
+		return ""
+	}
+	return shortDrvLabel(cmp.Or(m[1], m[2]))
 }
 
 func isNoisyGitLine(s string) bool {
@@ -211,31 +324,55 @@ func isNoisyGitLine(s string) bool {
 		strings.HasPrefix(s, "warning: redirecting to ")
 }
 
-func (t *LogTracker) formatProgress(detail string) string {
-	var stats []string
-	if t.fetchExpected > 0 {
-		stats = append(stats, fmt.Sprintf("↓ %d/%d", t.fetchDone, t.fetchExpected))
+func fieldString(fields []json.RawMessage, i int) string {
+	if i >= len(fields) {
+		return ""
 	}
-	if t.buildExpected > 0 {
-		stats = append(stats, fmt.Sprintf("↑ %d/%d", t.buildDone, t.buildExpected))
-	} else if t.builtCnt > 0 {
-		stats = append(stats, fmt.Sprintf("↑ %d", t.builtCnt))
+	var s string
+	_ = json.Unmarshal(fields[i], &s)
+	return s
+}
+
+func fieldInt(fields []json.RawMessage, i int) int64 {
+	if i >= len(fields) {
+		return 0
 	}
-	if len(stats) == 0 {
-		return detail
+	var n int64
+	_ = json.Unmarshal(fields[i], &n)
+	return n
+}
+
+func fieldHost(fields []json.RawMessage, i int) string {
+	return storeHost(fieldString(fields, i))
+}
+
+func isLocalStore(uri string) bool {
+	switch {
+	case uri == "", uri == "local", uri == "daemon", uri == "auto",
+		strings.HasPrefix(uri, "local?"), strings.HasPrefix(uri, "daemon?"),
+		strings.HasPrefix(uri, "unix://"), strings.HasPrefix(uri, "/"):
+		return true
 	}
-	if detail == "" {
-		return strings.Join(stats, " ")
+	return false
+}
+
+// storeHost shortens a store/machine URI ("ssh-ng://root@beef", "https://cache.nixos.org") to a host label.
+func storeHost(uri string) string {
+	if isLocalStore(uri) {
+		return ""
 	}
-	return strings.Join(stats, " ") + "  " + detail
+	if u, err := url.Parse(uri); err == nil && u.Host != "" {
+		return u.Hostname()
+	}
+	if _, rest, ok := strings.Cut(uri, "@"); ok {
+		return rest
+	}
+	return uri
 }
 
 func extractDrvName(fields []json.RawMessage, fallback string) string {
-	if len(fields) > 0 {
-		var p string
-		if json.Unmarshal(fields[0], &p) == nil && p != "" {
-			return shortDrvLabel(p)
-		}
+	if p := fieldString(fields, 0); p != "" {
+		return shortDrvLabel(p)
 	}
 	if i := strings.Index(fallback, "/nix/store/"); i >= 0 {
 		rest := fallback[i:]
@@ -248,11 +385,8 @@ func extractDrvName(fields []json.RawMessage, fallback string) string {
 }
 
 func extractStoreLabel(fields []json.RawMessage, fallback string) string {
-	if len(fields) > 0 {
-		var p string
-		if json.Unmarshal(fields[0], &p) == nil && strings.HasPrefix(p, "/nix/store/") {
-			return shortDrvLabel(p)
-		}
+	if p := fieldString(fields, 0); strings.HasPrefix(p, "/nix/store/") {
+		return shortDrvLabel(p)
 	}
 	if i := strings.Index(fallback, "/nix/store/"); i >= 0 {
 		rest := fallback[i:]

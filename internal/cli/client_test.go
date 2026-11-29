@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/charmbracelet/x/ansi"
+
 	"tangled.org/dunkirk.sh/stoker/internal/protocol"
 )
 
@@ -83,8 +85,8 @@ func TestUIFormatHelpers(t *testing.T) {
 		t.Fatalf("expected continuation indent, got %q", wrapped[1])
 	}
 
-	if stats, rest := splitBuildStats("↓ 3/12 ↑ 1/4  building stoker (buildPhase)"); stats != "↓ 3/12 ↑ 1/4" || rest != "building stoker (buildPhase)" {
-		t.Fatalf("splitBuildStats = (%q, %q)", stats, rest)
+	if got := formatClock(62 * time.Second); got != "1m02s" {
+		t.Fatalf("formatClock = %q", got)
 	}
 
 	if _, ok := formatLogBody("remote: Enumerating objects: 55, done."); ok {
@@ -166,5 +168,47 @@ func TestWatchSelfUpgradeWaitsUntilIdle(t *testing.T) {
 	case <-restarted:
 	case <-time.After(500 * time.Millisecond):
 		t.Fatalf("expected restart once coordinator became idle")
+	}
+}
+
+func TestDixRows(t *testing.T) {
+	strip := func(s string) string { return ansi.Strip(s) }
+	d := &protocol.ClosureDiff{
+		Updated: []protocol.PackageChange{
+			{Name: "linux-firmware", Status: "upgraded", Selection: "unselected", SizeDelta: 9900,
+				Versions: []protocol.VersionDiff{{Old: "20260221", New: "20260309", OldCount: 1, NewCount: 1}}},
+			{Name: "source", Status: "changed", Selection: "selected", SizeDelta: -2 << 20},
+		},
+		Added:     []protocol.PackageChange{{Name: "foo", Status: "added", Selection: "selected", Versions: []protocol.VersionDiff{{New: "1.0.0", NewCount: 2}}}},
+		FromPaths: 7529, ToPaths: 7536, AddedPaths: 5054, RemovedPaths: 5047,
+		FromBytes: 1 << 30, ToBytes: 1<<30 + 12<<20,
+	}
+	got := strip(strings.Join(formatDiffLines(d, 0, ""), "\n"))
+	for _, want := range []string{
+		"CHANGED (2)",
+		"[U.] linux-firmware 20260221 -> 20260309, +9.67 KiB",
+		"[C*] source         -2.00 MiB",
+		"ADDED (1)",
+		"[A*] foo            1.0.0 ×2",
+		"PATHS: 7529 -> 7536 (+5054, -5047)",
+		"SIZE: 1.00 GiB -> 1.01 GiB (+12.0 MiB)",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in:\n%s", want, got)
+		}
+	}
+	t.Log("\n" + got)
+}
+
+func TestActivityRows(t *testing.T) {
+	cases := map[string]protocol.ActiveBuild{
+		"⏵ stoker-1 on beef (buildPhase) ⏱ 12s": {Kind: "build", Name: "stoker-1", Host: "beef", Phase: "buildPhase"},
+		"↓ ⏵ foo-1.2 from cache.nixos.org 1.00 MiB/2.00 MiB ⏱ 12s": {Kind: "fetch", Name: "foo-1.2", Host: "cache.nixos.org", BytesDone: 1 << 20, BytesExp: 2 << 20},
+		"⚠ bar-1 failed after ⏱ 12s in checkPhase": {Kind: "build", Name: "bar-1", Status: "failed", Phase: "checkPhase"},
+	}
+	for want, a := range cases {
+		if got := ansi.Strip(formatActivity(a, 12*time.Second)); got != want {
+			t.Fatalf("formatActivity = %q, want %q", got, want)
+		}
 	}
 }

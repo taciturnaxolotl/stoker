@@ -183,11 +183,17 @@ type FleetStatusResponse struct {
 	Nodes           []NodeStatusSummary `json:"nodes"`
 }
 
-// ActiveBuild represents a single in-flight Nix build or fetch activity.
+// ActiveBuild represents a single Nix build or transfer activity, nom-style.
 type ActiveBuild struct {
-	Kind  string `json:"kind"` // "build" or "fetch"
-	Name  string `json:"name"`
-	Phase string `json:"phase,omitempty"`
+	Kind   string `json:"kind"` // "build", "fetch" (download), or "upload"
+	Name   string `json:"name"`
+	Phase  string `json:"phase,omitempty"`
+	Host   string `json:"host,omitempty"`   // remote builder or substituter, empty for local
+	Status string `json:"status,omitempty"` // "" running, "done", or "failed"
+	// ElapsedMS is the running time at snapshot, or the total duration once finished.
+	ElapsedMS int64 `json:"elapsed_ms,omitempty"`
+	BytesDone int64 `json:"bytes_done,omitempty"`
+	BytesExp  int64 `json:"bytes_expected,omitempty"`
 }
 
 // BuildStats holds structured nom-style build and fetch progress counters.
@@ -195,6 +201,8 @@ type BuildStats struct {
 	Running       int64 `json:"running,omitempty"`
 	Done          int64 `json:"done,omitempty"`
 	Expected      int64 `json:"expected,omitempty"`
+	Failed        int64 `json:"failed,omitempty"`
+	FetchRunning  int64 `json:"fetch_running,omitempty"`
 	FetchDone     int64 `json:"fetch_done,omitempty"`
 	FetchExpected int64 `json:"fetch_expected,omitempty"`
 }
@@ -314,6 +322,23 @@ type PackageChange struct {
 	Name       string `json:"name"`
 	OldVersion string `json:"old_version,omitempty"`
 	NewVersion string `json:"new_version,omitempty"`
+	// dix-style detail. Status is upgraded|downgraded|changed|mixed|added|removed;
+	// Selection is selected|newly_selected|unselected|newly_unselected.
+	Status    string        `json:"status,omitempty"`
+	Selection string        `json:"selection,omitempty"`
+	Versions  []VersionDiff `json:"versions,omitempty"`
+	Omitted   bool          `json:"omitted,omitempty"` // some versions are identical on both sides
+	SizeDelta int64         `json:"size_delta,omitempty"`
+}
+
+// VersionDiff pairs one old version with one new version. A zero count means
+// that side is absent (a version was added or removed); equal versions with
+// different counts mean only the number of store paths changed.
+type VersionDiff struct {
+	Old      string `json:"old,omitempty"`
+	New      string `json:"new,omitempty"`
+	OldCount int    `json:"old_count,omitempty"`
+	NewCount int    `json:"new_count,omitempty"`
 }
 
 type ClosureDiff struct {
@@ -326,6 +351,7 @@ type ClosureDiff struct {
 	RemovedPaths int             `json:"removed_paths,omitempty"`
 	FromBytes    int64           `json:"from_bytes,omitempty"`
 	ToBytes      int64           `json:"to_bytes,omitempty"`
+	Hidden       int             `json:"hidden,omitempty"`
 	Summary      string          `json:"summary,omitempty"`
 }
 
