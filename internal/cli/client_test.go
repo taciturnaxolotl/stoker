@@ -123,7 +123,7 @@ func TestRenderStatusCompact(t *testing.T) {
 			},
 		},
 	})
-	out := buf.String()
+	out := ansi.Strip(buf.String())
 	for _, want := range []string{"● beef", "5m ago", "darwin-system-26.05.d31953c", "c84f45002e", "✗ terebithia", "unreachable", "connection refused"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("renderStatus missing %q in:\n%s", want, out)
