@@ -54,7 +54,7 @@ func setSystemProfile(ctx context.Context, storePath string, log io.Writer) erro
 }
 
 func runLogged(ctx context.Context, log io.Writer, name string, args ...string) error {
-	cmd := exec.CommandContext(ctx, name, args...)
+	cmd := exec.CommandContext(ctx, nix.ResolveBin(name), args...)
 	cmd.Env = nix.CleanEnv()
 	if log != nil {
 		fmt.Fprintf(log, "$ %s %s\n", name, strings.Join(args, " "))

@@ -102,6 +102,31 @@ func CleanEnv() []string {
 	return out
 }
 
+// ResolveBin finds a tool on the CleanEnv PATH. exec.Command resolves
+// bare names against the parent's PATH, and units started by systemd-run on
+// NixOS have no Nix on theirs, so plain "nix" would fail there.
+func ResolveBin(name string) string {
+	if strings.ContainsRune(name, '/') {
+		return name
+	}
+	for _, kv := range CleanEnv() {
+		path, ok := strings.CutPrefix(kv, "PATH=")
+		if !ok {
+			continue
+		}
+		for dir := range strings.SplitSeq(path, ":") {
+			if dir == "" {
+				continue
+			}
+			full := filepath.Join(dir, name)
+			if fi, err := os.Stat(full); err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
+				return full
+			}
+		}
+	}
+	return name
+}
+
 // EvalResult holds the evaluated toplevel output and derivation paths for a node.
 type EvalResult struct {
 	OutPath string `json:"outPath"`
@@ -139,7 +164,7 @@ func (r *CLIRunner) nixCmd(ctx context.Context, args ...string) *exec.Cmd {
 	full := make([]string, 0, len(nixExtraFlags)+len(args))
 	full = append(full, nixExtraFlags...)
 	full = append(full, args...)
-	cmd := exec.CommandContext(ctx, bin, full...)
+	cmd := exec.CommandContext(ctx, ResolveBin(bin), full...)
 	cmd.Env = CleanEnv()
 	return cmd
 }
@@ -344,7 +369,7 @@ func (r *CLIRunner) Realize(ctx context.Context, storePath string, onLine func(s
 	if _, err := os.Stat(storePath); err == nil {
 		return nil
 	}
-	cmd := exec.CommandContext(ctx, r.nixStoreBin(), "--realise", storePath)
+	cmd := exec.CommandContext(ctx, ResolveBin(r.nixStoreBin()), "--realise", storePath)
 	cmd.Env = CleanEnv()
 	stderr, err := cmd.StderrPipe()
 	if err != nil {

@@ -2,6 +2,7 @@ package nix
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -248,5 +249,21 @@ func TestParsePathInfoJSONAndSizes(t *testing.T) {
 	}
 	if diff.FromBytes != 3072 || diff.ToBytes != 5120 {
 		t.Fatalf("unexpected byte sizes: from=%d to=%d", diff.FromBytes, diff.ToBytes)
+	}
+}
+
+func TestResolveBinUsesCleanPath(t *testing.T) {
+	dir := t.TempDir()
+	bin := dir + "/fake-nix-tool"
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Parent PATH lacks the tool; CleanEnv appends it, as on a systemd-run unit.
+	t.Setenv("PATH", "/nonexistent:"+dir)
+	if got := ResolveBin("fake-nix-tool"); got != bin {
+		t.Fatalf("ResolveBin = %q, want %q", got, bin)
+	}
+	if got := ResolveBin("/abs/nix"); got != "/abs/nix" {
+		t.Fatalf("absolute paths must pass through, got %q", got)
 	}
 }
