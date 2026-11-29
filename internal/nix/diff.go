@@ -160,7 +160,31 @@ func SplitStoreName(storePath string) (string, string) {
 			return rest[:i], rest[i+1:]
 		}
 	}
+	// Also treat trailing 7..40 char lowercase hex git revs (with at least one digit) as versions.
+	if idx := strings.LastIndexByte(rest, '-'); idx > 0 {
+		if isHexGitRev(rest[idx+1:]) {
+			return rest[:idx], rest[idx+1:]
+		}
+	}
 	return rest, ""
+}
+
+func isHexGitRev(s string) bool {
+	if len(s) < 7 || len(s) > 40 {
+		return false
+	}
+	hasDigit := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case c >= 'a' && c <= 'f':
+		default:
+			return false
+		}
+	}
+	return hasDigit
 }
 
 func formatDiffSummary(d *protocol.ClosureDiff) string {

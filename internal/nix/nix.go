@@ -76,18 +76,28 @@ func CleanEnv() []string {
 		pathParts = append(pathParts, cur)
 	}
 	env := os.Environ()
-	out := make([]string, 0, len(env)+1)
+	out := make([]string, 0, len(env)+2)
 	foundPath := false
+	foundHome := false
 	for _, kv := range env {
-		if strings.HasPrefix(kv, "PATH=") {
+		switch {
+		case strings.HasPrefix(kv, "PATH="):
 			out = append(out, "PATH="+strings.Join(pathParts, ":"))
 			foundPath = true
-		} else {
+		case strings.HasPrefix(kv, "HOME="):
+			if strings.TrimPrefix(kv, "HOME=") != "" {
+				out = append(out, kv)
+				foundHome = true
+			}
+		default:
 			out = append(out, kv)
 		}
 	}
 	if !foundPath {
 		out = append(out, "PATH="+strings.Join(pathParts, ":"))
+	}
+	if !foundHome {
+		out = append(out, "HOME=/root")
 	}
 	return out
 }

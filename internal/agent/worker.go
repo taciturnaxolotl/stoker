@@ -81,7 +81,9 @@ func RunActivate(ctx context.Context, state *StateStore, plat Platform, nixRunne
 
 	var diff *protocol.ClosureDiff
 	if pending.PreviousPath != "" {
-		if d, err := nixRunner.ClosureDiff(actCtx, pending.PreviousPath, pending.TargetPath); err == nil {
+		if d, err := nixRunner.ClosureDiff(actCtx, pending.PreviousPath, pending.TargetPath); err != nil {
+			fmt.Fprintf(log, "[stoker] closure diff warning: %v\n", err)
+		} else {
 			diff = d
 		}
 	}

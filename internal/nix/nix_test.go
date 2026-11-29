@@ -87,6 +87,15 @@ func TestComputeClosureDiff(t *testing.T) {
 	if len(diff.Updated) != 1 || diff.Updated[0].Name != "curl" || diff.Updated[0].OldVersion != "8.9.0" || diff.Updated[0].NewVersion != "8.10.1" {
 		t.Fatalf("unexpected updated: %+v", diff.Updated)
 	}
+
+	// Git short-rev versions starting with a-f should still pair with 0-9 revs as updates.
+	revDiff := ComputeClosureDiff(
+		[]string{"/nix/store/0123456789abcdfghijklmnpqrsvwxyz-stoker-cb6d61e"},
+		[]string{"/nix/store/1123456789abcdfghijklmnpqrsvwxyz-stoker-4f212c2"},
+	)
+	if len(revDiff.Updated) != 1 || revDiff.Updated[0].Name != "stoker" || revDiff.Updated[0].OldVersion != "cb6d61e" || revDiff.Updated[0].NewVersion != "4f212c2" {
+		t.Fatalf("unexpected git-rev diff: %+v", revDiff)
+	}
 }
 
 func TestLogTrackerInternalJSON(t *testing.T) {
