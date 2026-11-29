@@ -13,6 +13,8 @@ import (
 
 // Nix internal-json activity and result type codes (from nix/src/libutil/logging.hh).
 const (
+	actCopyPaths  = 103
+	actBuilds     = 104
 	actBuild      = 105
 	actCopyPath   = 106
 	actSubstitute = 109
@@ -38,6 +40,9 @@ type LogTracker struct {
 	builds   map[int64]*buildActivity
 	fetches  map[int64]string
 	builtCnt int
+
+	buildsActID    int64
+	copyPathsActID int64
 
 	buildDone, buildExpected int64
 	fetchDone, fetchExpected int64
@@ -112,6 +117,10 @@ func (t *LogTracker) ParseEvent(line string) (string, *[]protocol.ActiveBuild, b
 	switch ev.Action {
 	case "start":
 		switch ev.Type {
+		case actBuilds:
+			t.buildsActID = ev.ID
+		case actCopyPaths:
+			t.copyPathsActID = ev.ID
 		case actBuild:
 			name := extractDrvName(ev.Fields, ev.Text)
 			t.builds[ev.ID] = &buildActivity{name: name}
@@ -149,9 +158,9 @@ func (t *LogTracker) ParseEvent(line string) (string, *[]protocol.ActiveBuild, b
 				var done, expected int64
 				_ = json.Unmarshal(ev.Fields[0], &done)
 				_ = json.Unmarshal(ev.Fields[1], &expected)
-				if _, isBuild := t.builds[ev.ID]; isBuild {
+				if ev.ID == t.buildsActID {
 					t.buildDone, t.buildExpected = done, expected
-				} else if _, isFetch := t.fetches[ev.ID]; isFetch {
+				} else if ev.ID == t.copyPathsActID {
 					t.fetchDone, t.fetchExpected = done, expected
 				}
 			}

@@ -250,7 +250,7 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 			return
 		}
 		np.lastLog = body
-		line := styleNode.Render(ev.Node+">") + " " + body
+		line := styleNode.Render(ev.Node) + " " + body
 		scrollLines = append(scrollLines, wrapLines(line, width, "  ")...)
 	}
 

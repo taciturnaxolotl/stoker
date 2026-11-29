@@ -92,8 +92,12 @@ func TestComputeClosureDiff(t *testing.T) {
 func TestLogTrackerInternalJSON(t *testing.T) {
 	tr := NewLogTracker()
 
+	// Real Nix internal-json emits actBuilds (104) as the parent for resProgress (105).
+	tr.ParseEvent(`@nix {"action":"start","id":1,"type":104,"text":""}`)
+	tr.ParseEvent(`@nix {"action":"result","id":1,"type":105,"fields":[1,4,1,0]}`)
+
 	line, active, ok := tr.ParseEvent(`@nix {"action":"start","id":10,"type":105,"fields":["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-stoker-0.1.drv",""],"text":"building '/nix/store/0123456789abcdfghijklmnpqrsvwxyz-stoker-0.1.drv'"}`)
-	if !ok || line != "↑ 1  building stoker-0.1" {
+	if !ok || line != "↑ 1/4  building stoker-0.1" {
 		t.Fatalf("start build: ok=%v line=%q", ok, line)
 	}
 	if active == nil || len(*active) != 1 || (*active)[0].Name != "stoker-0.1" {
@@ -101,7 +105,7 @@ func TestLogTrackerInternalJSON(t *testing.T) {
 	}
 
 	line, active, ok = tr.ParseEvent(`@nix {"action":"result","id":10,"type":104,"fields":["buildPhase"]}`)
-	if !ok || line != "↑ 1  building stoker-0.1 (buildPhase)" {
+	if !ok || line != "↑ 1/4  building stoker-0.1 (buildPhase)" {
 		t.Fatalf("setPhase: ok=%v line=%q", ok, line)
 	}
 	if active == nil || len(*active) != 1 || (*active)[0].Phase != "buildPhase" {
