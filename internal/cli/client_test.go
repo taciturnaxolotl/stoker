@@ -255,10 +255,9 @@ func TestPlainDeployUIForCI(t *testing.T) {
 	for _, want := range []string{
 		"> Deploying 43a1c25b8779",
 		"beef > eval evaluating darwinConfigurations.beef",
-		"beef unchanged  13s",
+		"beef unchanged 13s",
 		"prattle ✔ etc ⏱ 2s",
-		"prattle  deployed   50s  ~1",
-		"::group::prattle ~1",
+		"::group::prattle deployed 50s ~1",
 		"[C*] stoker 5b3262a -> 9f65a6d",
 		"::endgroup::",
 		"1 deployed, 1 unchanged in",

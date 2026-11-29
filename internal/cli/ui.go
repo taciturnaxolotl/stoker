@@ -507,31 +507,29 @@ func (u *deployUI) renderPlainLocked(lines []string, final bool) {
 	if final && len(u.order) > 0 {
 		gha := isGitHubActions()
 		buf.WriteByte('\n')
-		for _, l := range u.hostTableLocked() {
-			buf.WriteString(l + "\n")
-		}
-		for _, name := range u.order {
-			np := u.nodes[name]
-			if np.status != "ok" || np.diff == nil {
-				continue
-			}
-			diffLines := formatDiffLines(np.diff, 0, "")
-			if len(diffLines) == 0 {
-				continue
-			}
-			if gha {
+		prevDiff := false
+		for _, sec := range u.finalSectionsLocked() {
+			switch {
+			case sec.diff != nil && gha:
 				// Group titles are plain text in the Actions log viewer.
-				title := name + " " + ansi.Strip(formatDiffCounts(np.diff))
-				buf.WriteString("::group::" + strings.TrimSpace(title) + "\n")
-			} else {
-				buf.WriteString("\n" + styleNode.Render(name) + "\n")
-			}
-			for _, l := range diffLines {
-				buf.WriteString(l + "\n")
-			}
-			if gha {
+				buf.WriteString("::group::" + ansi.Strip(sec.header) + "\n")
+				for _, l := range formatDiffLines(sec.diff, 0, "") {
+					buf.WriteString(l + "\n")
+				}
 				buf.WriteString("::endgroup::\n")
+			case sec.diff != nil:
+				if !prevDiff {
+					buf.WriteByte('\n')
+				}
+				buf.WriteString(sec.header + "\n")
+				for _, l := range formatDiffLines(sec.diff, 0, "") {
+					buf.WriteString(l + "\n")
+				}
+				buf.WriteByte('\n')
+			default:
+				buf.WriteString(sec.header + "\n")
 			}
+			prevDiff = sec.diff != nil && !gha
 		}
 		for _, name := range u.order {
 			np := u.nodes[name]
@@ -540,7 +538,10 @@ func (u *deployUI) renderPlainLocked(lines []string, final bool) {
 			}
 		}
 		if summary := u.formatFinalSummaryLocked(); summary != "" {
-			buf.WriteString("\n" + summary + "\n")
+			if !prevDiff {
+				buf.WriteByte('\n')
+			}
+			buf.WriteString(summary + "\n")
 		}
 		u.writeStepSummaryLocked()
 	}
@@ -619,7 +620,7 @@ var (
 //	┃  ⏵ stoker-9f65a6d (buildPhase) ⏱ 12s
 //	┃  ↓ ⏵ foo-1.2 from cache.nixos.org 1.2 MiB/3.4 MiB ⏱ 2s
 //	┣━ ✔ prattle  done  ⏱ 19.2s
-//	┗━ ∑ ⏵ 1 │ ✔ 3 │ ⏸ 5 │ ↓ ⏵ 1 │ ↓ ✔ 4 │ ⏱ 1m02s
+//	┗━ ⏵ 1 ✔ 3 ⏸ 5 ↓ ⏵ 1 ↓ ✔ 4 ⏱ 1m02s
 func (u *deployUI) formatLiveFrameLocked(width int) []string {
 	maxRows := 6
 	if _, h, err := termSize(u.rawOut); err == nil && h > 0 {
@@ -629,13 +630,14 @@ func (u *deployUI) formatLiveFrameLocked(width int) []string {
 	var lines []string
 	var total protocol.BuildStats
 	multi := len(u.order) > 1
+	headers := u.formatNodeHeaders(multi)
 	for i, name := range u.order {
 		np := u.nodes[name]
 		corner := "┣━"
 		if i == 0 {
 			corner = "┏━"
 		}
-		lines = append(lines, fitSingleLine(frameStyle.Render(corner)+" "+u.formatNodeHeader(np, multi), width))
+		lines = append(lines, fitSingleLine(frameStyle.Render(corner)+" "+headers[name], width))
 		if !np.finished {
 			for _, row := range u.formatActivityRows(np, maxRows) {
 				lines = append(lines, fitSingleLine(frameStyle.Render("┃")+"  "+row, width))
@@ -654,14 +656,17 @@ func (u *deployUI) formatLiveFrameLocked(width int) []string {
 
 	// One host: its build counters live on the closing line. Several hosts:
 	// each header already has its counters, so close with a per-host tally.
-	var cells []string
+	var tally string
 	if multi {
-		cells = u.hostTallyLocked()
+		tally = strings.Join(u.hostTallyLocked(), styleDim.Render(", "))
 	} else {
-		cells = statCells(&total)
+		tally = strings.Join(statCells(&total), " ")
 	}
-	cells = append(cells, styleDim.Render(glyphClock+" "+formatClock(time.Since(u.startedAt))))
-	lines = append(lines, fitSingleLine(frameStyle.Render("┗━")+" "+strings.Join(cells, styleDim.Render(" │ ")), width))
+	if tally != "" {
+		tally += " "
+	}
+	tally += styleDim.Render(glyphClock + " " + formatClock(time.Since(u.startedAt)))
+	lines = append(lines, fitSingleLine(frameStyle.Render("┗━")+" "+tally, width))
 	return lines
 }
 
@@ -718,23 +723,21 @@ func (u *deployUI) activeNodeCountLocked() int {
 	return n
 }
 
-func (u *deployUI) formatNodeHeader(np *nodeProgress, withStats bool) string {
-	var icon, state string
+// nodeHeaderCols splits a node's live header into icon, state word, elapsed
+// clock, and trailing detail (build counters or diff counts) so the frame can
+// align every column across hosts.
+func (u *deployUI) nodeHeaderCols(np *nodeProgress, withStats bool) (icon, state, clock, detail string) {
 	switch {
 	case !np.finished:
 		icon = styleAccent.Render(spinnerFrames[u.frame%len(spinnerFrames)])
 		state = stylePhase.Render(string(np.phase))
 		if withStats && np.buildStats != nil {
-			if cells := statCells(np.buildStats); len(cells) > 0 {
-				state += "  " + strings.Join(cells, styleDim.Render(" │ "))
-			}
+			detail = strings.Join(statCells(np.buildStats), " ")
 		}
 	case np.status == "ok":
 		icon = styleOK.Render(glyphDone)
 		state = styleOK.Render("done")
-		if c := formatDiffCounts(np.diff); c != "" {
-			state += " " + c
-		}
+		detail = formatDiffCounts(np.diff)
 	case np.status == "skipped":
 		icon = styleDim.Render("·")
 		state = styleDim.Render("unchanged")
@@ -745,12 +748,30 @@ func (u *deployUI) formatNodeHeader(np *nodeProgress, withStats bool) string {
 		icon = styleErr.Render(glyphWarn)
 		state = styleErr.Render(np.status)
 	}
-
 	elapsed := time.Duration(np.durationMS) * time.Millisecond
 	if np.durationMS == 0 {
 		elapsed = time.Since(np.startedAt)
 	}
-	return fmt.Sprintf("%s %s  %s  %s", icon, styleBold.Render(np.name), state, styleDim.Render(glyphClock+" "+formatClock(elapsed)))
+	return icon, state, formatClock(elapsed), detail
+}
+
+// formatNodeHeaders renders live headers with the name column aligned and
+// everything after it flowing naturally.
+func (u *deployUI) formatNodeHeaders(withStats bool) map[string]string {
+	nameW := 0
+	for _, name := range u.order {
+		nameW = max(nameW, len(name))
+	}
+	out := make(map[string]string, len(u.order))
+	for _, name := range u.order {
+		icon, state, clock, detail := u.nodeHeaderCols(u.nodes[name], withStats)
+		line := fmt.Sprintf("%s %s %s %s", icon, styleBold.Render(fmt.Sprintf("%-*s", nameW, name)), state, styleDim.Render(glyphClock+" "+clock))
+		if detail != "" {
+			line += " " + detail
+		}
+		out[name] = line
+	}
+	return out
 }
 
 // formatActivityRows renders running builds and transfers, then recently
@@ -851,8 +872,8 @@ func formatActivity(a protocol.ActiveBuild, elapsed time.Duration) string {
 	return b.String()
 }
 
-// statCells renders nom's summary cells: builds ⏵ running │ ✔ done │ ⏸ planned
-// (and ⚠ failed), then downloads ↓ ⏵ │ ↓ ✔ │ ↓ ⏸. Non-zero numbers are bold.
+// statCells renders nom's summary cells: builds ⏵ running, ✔ done, ⏸ planned
+// (and ⚠ failed), then downloads ↓ ⏵, ↓ ✔, ↓ ⏸. Non-zero numbers are bold.
 func statCells(s *protocol.BuildStats) []string {
 	if s == nil {
 		return nil
@@ -918,19 +939,22 @@ func formatClock(d time.Duration) string {
 //
 //	1 deployed, 1 unchanged in 1m31s
 func (u *deployUI) formatFinalLocked(width int) []string {
-	lines := u.hostTableLocked()
-	for _, name := range u.order {
-		np := u.nodes[name]
-		if np.status != "ok" || np.diff == nil {
-			continue
+	var lines []string
+	for _, sec := range u.finalSectionsLocked() {
+		if sec.diff != nil && len(lines) > 0 && lines[len(lines)-1] != "" {
+			lines = append(lines, "")
 		}
-		if diffLines := formatDiffLines(np.diff, width, ""); len(diffLines) > 0 {
-			lines = append(lines, "", styleNode.Render(name))
-			lines = append(lines, diffLines...)
+		lines = append(lines, sec.header)
+		if sec.diff != nil {
+			lines = append(lines, formatDiffLines(sec.diff, width, "")...)
+			lines = append(lines, "")
 		}
 	}
 	if summary := u.formatFinalSummaryLocked(); summary != "" {
-		lines = append(lines, "", summary)
+		if len(lines) > 0 && lines[len(lines)-1] != "" {
+			lines = append(lines, "")
+		}
+		lines = append(lines, summary)
 	}
 	for i, l := range lines {
 		lines[i] = fitSingleLine(l, width)
@@ -938,27 +962,29 @@ func (u *deployUI) formatFinalLocked(width int) []string {
 	return lines
 }
 
-func (u *deployUI) hostTableLocked() []string {
-	nameW, stateW, durW := 0, 0, 0
+type finalSection struct {
+	header string
+	diff   *protocol.ClosureDiff // nil when there is no package diff to show
+}
+
+// finalSectionsLocked yields one section per host: a header line plus that
+// host's diff, if any.
+func (u *deployUI) finalSectionsLocked() []finalSection {
+	out := make([]finalSection, 0, len(u.order))
 	for _, name := range u.order {
 		np := u.nodes[name]
-		nameW = max(nameW, len(name))
-		stateW = max(stateW, lipgloss.Width(nodeState(np)))
-		durW = max(durW, len(nodeDuration(np)))
-	}
-	lines := make([]string, 0, len(u.order))
-	for _, name := range u.order {
-		np := u.nodes[name]
-		state := nodeState(np)
-		line := styleNode.Render(fmt.Sprintf("%-*s", nameW, name)) + "  " +
-			state + strings.Repeat(" ", stateW-lipgloss.Width(state)) + "  " +
-			styleDim.Render(fmt.Sprintf("%*s", durW, nodeDuration(np)))
-		if c := formatDiffCounts(np.diff); c != "" && np.status == "ok" {
-			line += "  " + c
+		sec := finalSection{header: styleNode.Render(name) + " " + nodeResult(np)}
+		if np.status == "ok" && np.diff != nil {
+			if c := formatDiffCounts(np.diff); c != "" {
+				sec.header += " " + c
+			}
+			if len(formatDiffLines(np.diff, 0, "")) > 0 {
+				sec.diff = np.diff
+			}
 		}
-		lines = append(lines, strings.TrimRight(line, " "))
+		out = append(out, sec)
 	}
-	return lines
+	return out
 }
 
 func (u *deployUI) formatFinalSummaryLocked() string {
@@ -1019,10 +1045,10 @@ func nodeDuration(np *nodeProgress) string {
 	return formatClock(time.Duration(np.durationMS) * time.Millisecond)
 }
 
-// nodeResult is the outcome plus duration, e.g. "deployed  49s".
+// nodeResult is the outcome plus duration, e.g. "deployed 49s".
 func nodeResult(np *nodeProgress) string {
 	if d := nodeDuration(np); d != "" {
-		return nodeState(np) + "  " + styleDim.Render(d)
+		return nodeState(np) + " " + styleDim.Render(d)
 	}
 	return nodeState(np)
 }
