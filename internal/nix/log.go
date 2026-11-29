@@ -34,6 +34,13 @@ type internalLogEvent struct {
 	Fields []json.RawMessage `json:"fields"`
 }
 
+// BuildProgress is emitted by CLIRunner.Build for each meaningful Nix log update.
+type BuildProgress struct {
+	Line   string
+	Active *[]protocol.ActiveBuild
+	Stats  *protocol.BuildStats
+}
+
 // LogTracker turns `nix --log-format internal-json` stderr lines into compact,
 // nom-style progress summaries without requiring nix-output-monitor on the host.
 type LogTracker struct {
@@ -44,8 +51,8 @@ type LogTracker struct {
 	buildsActID    int64
 	copyPathsActID int64
 
-	buildDone, buildExpected int64
-	fetchDone, fetchExpected int64
+	buildDone, buildExpected, buildRunning int64
+	fetchDone, fetchExpected               int64
 }
 
 type buildActivity struct {
@@ -83,30 +90,41 @@ func (t *LogTracker) Active() []protocol.ActiveBuild {
 	return out
 }
 
-// ParseLine consumes one stderr line from `nix build --log-format internal-json`
-// and returns (progressLine, activeChanged, emit).
-func (t *LogTracker) ParseLine(line string) (string, bool) {
-	msg, _, emit := t.ParseEvent(line)
-	return msg, emit
+// Stats returns the current build/fetch counter snapshot.
+func (t *LogTracker) Stats() *protocol.BuildStats {
+	running := t.buildRunning
+	if int64(len(t.builds)) > running {
+		running = int64(len(t.builds))
+	}
+	expected := max(t.buildExpected, t.buildDone+running)
+	if expected == 0 && t.fetchExpected == 0 && t.builtCnt == 0 {
+		return nil
+	}
+	return &protocol.BuildStats{
+		Running:       running,
+		Done:          t.buildDone,
+		Expected:      expected,
+		FetchDone:     t.fetchDone,
+		FetchExpected: t.fetchExpected,
+	}
 }
 
-// ParseEvent consumes one stderr line and returns an optional log line, an optional
-// active-activity snapshot pointer (non-nil when the active set changed), and whether to emit.
-func (t *LogTracker) ParseEvent(line string) (string, *[]protocol.ActiveBuild, bool) {
+// ParseEvent consumes one stderr line and returns a BuildProgress update if the UI should refresh.
+func (t *LogTracker) ParseEvent(line string) (BuildProgress, bool) {
 	trimmed := strings.TrimSpace(line)
 	if !strings.HasPrefix(trimmed, "@nix ") {
 		if trimmed == "" || isNoisyGitLine(trimmed) {
-			return "", nil, false
+			return BuildProgress{}, false
 		}
 		if strings.HasPrefix(trimmed, "building '/nix/store/") {
-			return "building " + extractDrvName(nil, trimmed), nil, true
+			return BuildProgress{Line: "building " + extractDrvName(nil, trimmed)}, true
 		}
-		return trimmed, nil, true
+		return BuildProgress{Line: trimmed}, true
 	}
 
 	var ev internalLogEvent
 	if err := json.Unmarshal([]byte(trimmed[5:]), &ev); err != nil {
-		return "", nil, false
+		return BuildProgress{}, false
 	}
 
 	snap := func() *[]protocol.ActiveBuild {
@@ -125,12 +143,12 @@ func (t *LogTracker) ParseEvent(line string) (string, *[]protocol.ActiveBuild, b
 			name := extractDrvName(ev.Fields, ev.Text)
 			t.builds[ev.ID] = &buildActivity{name: name}
 			t.builtCnt++
-			return t.formatProgress("building " + name), snap(), true
+			return BuildProgress{Line: t.formatProgress("building " + name), Active: snap(), Stats: t.Stats()}, true
 		case actSubstitute, actCopyPath:
 			name := extractStoreLabel(ev.Fields, ev.Text)
 			if name != "" {
 				t.fetches[ev.ID] = name
-				return t.formatProgress("fetching " + name), snap(), true
+				return BuildProgress{Line: t.formatProgress("fetching " + name), Active: snap(), Stats: t.Stats()}, true
 			}
 		}
 
@@ -140,7 +158,7 @@ func (t *LogTracker) ParseEvent(line string) (string, *[]protocol.ActiveBuild, b
 		delete(t.builds, ev.ID)
 		delete(t.fetches, ev.ID)
 		if wasBuild || wasFetch {
-			return t.formatProgress(""), snap(), true
+			return BuildProgress{Line: t.formatProgress(""), Active: snap(), Stats: t.Stats()}, true
 		}
 
 	case "result":
@@ -150,33 +168,39 @@ func (t *LogTracker) ParseEvent(line string) (string, *[]protocol.ActiveBuild, b
 				var phase string
 				if json.Unmarshal(ev.Fields[0], &phase) == nil && phase != "" {
 					act.phase = phase
-					return t.formatProgress(fmt.Sprintf("building %s (%s)", act.name, phase)), snap(), true
+					return BuildProgress{Line: t.formatProgress(fmt.Sprintf("building %s (%s)", act.name, phase)), Active: snap(), Stats: t.Stats()}, true
 				}
 			}
 		case resProgress:
 			if len(ev.Fields) >= 2 {
-				var done, expected int64
+				var done, expected, running int64
 				_ = json.Unmarshal(ev.Fields[0], &done)
 				_ = json.Unmarshal(ev.Fields[1], &expected)
-				if ev.ID == t.buildsActID {
-					t.buildDone, t.buildExpected = done, expected
-				} else if ev.ID == t.copyPathsActID {
+				if len(ev.Fields) >= 3 {
+					_ = json.Unmarshal(ev.Fields[2], &running)
+				}
+				switch ev.ID {
+				case t.buildsActID:
+					t.buildDone, t.buildExpected, t.buildRunning = done, expected, running
+					return BuildProgress{Stats: t.Stats()}, true
+				case t.copyPathsActID:
 					t.fetchDone, t.fetchExpected = done, expected
+					return BuildProgress{Stats: t.Stats()}, true
 				}
 			}
 		case resBuildLogLine:
-			return "", nil, false
+			return BuildProgress{}, false
 		}
 
 	case "msg":
 		if ev.Level <= 1 && ev.Msg != "" {
 			first, _, _ := strings.Cut(strings.TrimSpace(ev.Msg), "\n")
 			if first != "" && !isNoisyGitLine(first) {
-				return first, nil, true
+				return BuildProgress{Line: first}, true
 			}
 		}
 	}
-	return "", nil, false
+	return BuildProgress{}, false
 }
 
 func isNoisyGitLine(s string) bool {

@@ -103,31 +103,34 @@ func TestLogTrackerInternalJSON(t *testing.T) {
 
 	// Real Nix internal-json emits actBuilds (104) as the parent for resProgress (105).
 	tr.ParseEvent(`@nix {"action":"start","id":1,"type":104,"text":""}`)
-	tr.ParseEvent(`@nix {"action":"result","id":1,"type":105,"fields":[1,4,1,0]}`)
-
-	line, active, ok := tr.ParseEvent(`@nix {"action":"start","id":10,"type":105,"fields":["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-stoker-0.1.drv",""],"text":"building '/nix/store/0123456789abcdfghijklmnpqrsvwxyz-stoker-0.1.drv'"}`)
-	if !ok || line != "↑ 1/4  building stoker-0.1" {
-		t.Fatalf("start build: ok=%v line=%q", ok, line)
-	}
-	if active == nil || len(*active) != 1 || (*active)[0].Name != "stoker-0.1" {
-		t.Fatalf("expected active build snapshot, got %+v", active)
+	ev, ok := tr.ParseEvent(`@nix {"action":"result","id":1,"type":105,"fields":[1,4,1,0]}`)
+	if !ok || ev.Stats == nil || ev.Stats.Done != 1 || ev.Stats.Expected != 4 || ev.Stats.Running != 1 {
+		t.Fatalf("resProgress: ok=%v stats=%+v", ok, ev.Stats)
 	}
 
-	line, active, ok = tr.ParseEvent(`@nix {"action":"result","id":10,"type":104,"fields":["buildPhase"]}`)
-	if !ok || line != "↑ 1/4  building stoker-0.1 (buildPhase)" {
-		t.Fatalf("setPhase: ok=%v line=%q", ok, line)
+	ev, ok = tr.ParseEvent(`@nix {"action":"start","id":10,"type":105,"fields":["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-stoker-0.1.drv",""],"text":"building '/nix/store/0123456789abcdfghijklmnpqrsvwxyz-stoker-0.1.drv'"}`)
+	if !ok || ev.Line != "↑ 1/4  building stoker-0.1" {
+		t.Fatalf("start build: ok=%v line=%q", ok, ev.Line)
 	}
-	if active == nil || len(*active) != 1 || (*active)[0].Phase != "buildPhase" {
-		t.Fatalf("expected buildPhase in active snapshot, got %+v", active)
+	if ev.Active == nil || len(*ev.Active) != 1 || (*ev.Active)[0].Name != "stoker-0.1" {
+		t.Fatalf("expected active build snapshot, got %+v", ev.Active)
 	}
 
-	if _, _, ok := tr.ParseEvent(`@nix {"action":"result","id":10,"type":101,"fields":["noisy compiler output"]}`); ok {
+	ev, ok = tr.ParseEvent(`@nix {"action":"result","id":10,"type":104,"fields":["buildPhase"]}`)
+	if !ok || ev.Line != "↑ 1/4  building stoker-0.1 (buildPhase)" {
+		t.Fatalf("setPhase: ok=%v line=%q", ok, ev.Line)
+	}
+	if ev.Active == nil || len(*ev.Active) != 1 || (*ev.Active)[0].Phase != "buildPhase" {
+		t.Fatalf("expected buildPhase in active snapshot, got %+v", ev.Active)
+	}
+
+	if _, ok := tr.ParseEvent(`@nix {"action":"result","id":10,"type":101,"fields":["noisy compiler output"]}`); ok {
 		t.Fatalf("expected raw build log line to be suppressed")
 	}
 
-	_, active, ok = tr.ParseEvent(`@nix {"action":"stop","id":10}`)
-	if !ok || active == nil || len(*active) != 0 {
-		t.Fatalf("expected stop to emit empty active snapshot, got ok=%v active=%+v", ok, active)
+	ev, ok = tr.ParseEvent(`@nix {"action":"stop","id":10}`)
+	if !ok || ev.Active == nil || len(*ev.Active) != 0 {
+		t.Fatalf("expected stop to emit empty active snapshot, got ok=%v active=%+v", ok, ev.Active)
 	}
 
 	if tr.BuiltCount() != 1 {

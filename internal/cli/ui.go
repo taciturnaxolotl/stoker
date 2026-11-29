@@ -130,6 +130,7 @@ type nodeProgress struct {
 	phase      protocol.EventPhase
 	status     string
 	stats      string
+	buildStats *protocol.BuildStats
 	diff       *protocol.ClosureDiff
 	diffCounts string
 	active     []protocol.ActiveBuild
@@ -237,12 +238,16 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 	if ev.Active != nil {
 		np.active = *ev.Active
 	}
+	if ev.BuildStats != nil {
+		np.buildStats = ev.BuildStats
+	}
 	if ev.Diff != nil {
 		np.diff = ev.Diff
 		np.diffCounts = formatDiffCounts(ev.Diff)
 	}
 	if ev.Phase != protocol.PhaseBuild || ev.Status != "" || ev.Error != "" {
 		np.active = nil
+		np.buildStats = nil
 	}
 
 	emitScroll := func(body string) {
@@ -568,8 +573,8 @@ func (u *deployUI) formatNodeFooter(np *nodeProgress, nameW int) string {
 			state = styleNode.Render(string(np.phase))
 		case protocol.PhaseBuild:
 			state = styleAccent.Render(string(np.phase))
-			if np.stats != "" {
-				state += " " + styleDim.Render(np.stats)
+			if bs := formatBuildStats(np.buildStats, np.stats); bs != "" {
+				state += "  " + bs
 			}
 		default:
 			state = stylePhase.Render(string(np.phase))
@@ -599,6 +604,30 @@ func (u *deployUI) formatNodeFooter(np *nodeProgress, nameW int) string {
 	}
 
 	return fmt.Sprintf("%s %s  %s%s", icon, styleBold.Render(fmt.Sprintf("%-*s", nameW, np.name)), state, dur)
+}
+
+// formatBuildStats renders nom-style colored build/fetch counters (▸ running | ✓ done | ⏸ queued).
+func formatBuildStats(s *protocol.BuildStats, fallback string) string {
+	if s == nil {
+		if fallback == "" {
+			return ""
+		}
+		return styleDim.Render(fallback)
+	}
+	sep := styleDim.Render(" | ")
+	var parts []string
+	if s.Expected > 0 || s.Running > 0 || s.Done > 0 {
+		queued := max(s.Expected-s.Done-s.Running, 0)
+		parts = append(parts,
+			styleWarn.Render(fmt.Sprintf("▸ %d", s.Running)),
+			styleOK.Render(fmt.Sprintf("✓ %d", s.Done)),
+			stylePhase.Render(fmt.Sprintf("⏸ %d", queued)),
+		)
+	}
+	if s.FetchExpected > 0 {
+		parts = append(parts, stylePhase.Render(fmt.Sprintf("↓ %d/%d", s.FetchDone, s.FetchExpected)))
+	}
+	return strings.Join(parts, sep)
 }
 
 func fitSingleLine(s string, width int) string {

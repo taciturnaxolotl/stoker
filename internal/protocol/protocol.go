@@ -190,16 +190,26 @@ type ActiveBuild struct {
 	Phase string `json:"phase,omitempty"`
 }
 
+// BuildStats holds structured nom-style build and fetch progress counters.
+type BuildStats struct {
+	Running       int64 `json:"running,omitempty"`
+	Done          int64 `json:"done,omitempty"`
+	Expected      int64 `json:"expected,omitempty"`
+	FetchDone     int64 `json:"fetch_done,omitempty"`
+	FetchExpected int64 `json:"fetch_expected,omitempty"`
+}
+
 // Event is a single NDJSON line streamed from coordinator to CLI / CI.
 type Event struct {
-	Timestamp  time.Time     `json:"ts"`
-	Node       string        `json:"node,omitempty"`
-	Phase      EventPhase    `json:"phase"`
-	Status     string        `json:"status,omitempty"`
-	Msg        string        `json:"msg,omitempty"`
-	DurationMS int64         `json:"duration_ms,omitempty"`
+	Timestamp  time.Time      `json:"ts"`
+	Node       string         `json:"node,omitempty"`
+	Phase      EventPhase     `json:"phase"`
+	Status     string         `json:"status,omitempty"`
+	Msg        string         `json:"msg,omitempty"`
+	DurationMS int64          `json:"duration_ms,omitempty"`
 	Diff       *ClosureDiff   `json:"diff,omitempty"`
 	Active     *[]ActiveBuild `json:"active,omitempty"`
+	BuildStats *BuildStats    `json:"build_stats,omitempty"`
 	Error      string         `json:"error,omitempty"`
 }
 
@@ -244,14 +254,15 @@ type BuildRequest struct {
 }
 
 type BuildEvent struct {
-	Timestamp time.Time      `json:"ts"`
-	Type      BuildEventType `json:"type"`
-	Line      string         `json:"line,omitempty"`
-	Active    *[]ActiveBuild `json:"active,omitempty"`
-	OutPath   string         `json:"out_path,omitempty"`
-	DrvPath   string         `json:"drv_path,omitempty"`
-	BuiltDrvs int            `json:"built_drvs,omitempty"`
-	Error     string         `json:"error,omitempty"`
+	Timestamp  time.Time      `json:"ts"`
+	Type       BuildEventType `json:"type"`
+	Line       string         `json:"line,omitempty"`
+	Active     *[]ActiveBuild `json:"active,omitempty"`
+	BuildStats *BuildStats    `json:"build_stats,omitempty"`
+	OutPath    string         `json:"out_path,omitempty"`
+	DrvPath    string         `json:"drv_path,omitempty"`
+	BuiltDrvs  int            `json:"built_drvs,omitempty"`
+	Error      string         `json:"error,omitempty"`
 }
 
 type ActivateRequest struct {

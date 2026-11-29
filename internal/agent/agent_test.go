@@ -86,7 +86,7 @@ func (f *fakeNixRunner) EvalToplevel(context.Context, string, string) (nix.EvalR
 func (f *fakeNixRunner) DryRunBuild(context.Context, string, string) ([]string, error) {
 	return nil, nil
 }
-func (f *fakeNixRunner) Build(context.Context, string, string, string, func(string, *[]protocol.ActiveBuild)) (string, int, error) {
+func (f *fakeNixRunner) Build(context.Context, string, string, string, func(nix.BuildProgress)) (string, int, error) {
 	return testTargetStore, 1, nil
 }
 func (f *fakeNixRunner) Realize(context.Context, string, func(string)) error {

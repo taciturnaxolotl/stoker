@@ -64,7 +64,7 @@ func (c *AgentClient) DiffPaths(ctx context.Context, node config.NodeConfig, fro
 	})
 }
 
-func (c *AgentClient) Build(ctx context.Context, node config.NodeConfig, req protocol.BuildRequest, onLog func(line string, active *[]protocol.ActiveBuild)) (outPath string, builtDrvs int, err error) {
+func (c *AgentClient) Build(ctx context.Context, node config.NodeConfig, req protocol.BuildRequest, onLog func(protocol.BuildEvent)) (outPath string, builtDrvs int, err error) {
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, defaultBuildTimeout)
@@ -82,7 +82,7 @@ func (c *AgentClient) Build(ctx context.Context, node config.NodeConfig, req pro
 		switch ev.Type {
 		case protocol.BuildEventLog:
 			if onLog != nil {
-				onLog(ev.Line, ev.Active)
+				onLog(ev)
 			}
 		case protocol.BuildEventResult:
 			outPath = ev.OutPath

@@ -112,7 +112,7 @@ type EvalResult struct {
 type Runner interface {
 	EvalToplevel(ctx context.Context, flakeRef, flakeAttr string) (EvalResult, error)
 	DryRunBuild(ctx context.Context, flakeRef, flakeAttr string) (unbuiltDrvs []string, err error)
-	Build(ctx context.Context, flakeRef, flakeAttr, drvPath string, onEvent func(line string, active *[]protocol.ActiveBuild)) (outPath string, builtDrvs int, err error)
+	Build(ctx context.Context, flakeRef, flakeAttr, drvPath string, onEvent func(BuildProgress)) (outPath string, builtDrvs int, err error)
 	Realize(ctx context.Context, storePath string, onLine func(string)) error
 	ClosureDiff(ctx context.Context, fromPath, toPath string) (*protocol.ClosureDiff, error)
 	PushCache(ctx context.Context, cmd []string, storePath string) error
@@ -273,7 +273,7 @@ func isCheapDrv(drv string) bool {
 
 // Build realizes either a flake attribute or a concrete .drv path, streaming
 // compact nom-style progress lines via onLine.
-func (r *CLIRunner) Build(ctx context.Context, flakeRef, flakeAttr, drvPath string, onEvent func(line string, active *[]protocol.ActiveBuild)) (string, int, error) {
+func (r *CLIRunner) Build(ctx context.Context, flakeRef, flakeAttr, drvPath string, onEvent func(BuildProgress)) (string, int, error) {
 	var args []string
 	if drvPath != "" {
 		if err := ValidateDrvPath(drvPath); err != nil {
@@ -316,8 +316,8 @@ func (r *CLIRunner) Build(ctx context.Context, flakeRef, flakeAttr, drvPath stri
 	})
 	wg.Go(func() {
 		scanLinesDrain(stderrPipe, func(line string) {
-			if msg, active, ok := tracker.ParseEvent(line); ok && onEvent != nil {
-				onEvent(msg, active)
+			if ev, ok := tracker.ParseEvent(line); ok && onEvent != nil {
+				onEvent(ev)
 			}
 		})
 	})
