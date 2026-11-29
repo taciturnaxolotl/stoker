@@ -761,17 +761,12 @@ func (u *deployUI) nodeHeaderCols(np *nodeProgress, withStats bool) (icon, state
 	return icon, state, formatClock(elapsed), detail
 }
 
-// formatNodeHeaders renders live headers with the name column aligned and
-// everything after it flowing naturally.
+// formatNodeHeaders renders each host's live header line.
 func (u *deployUI) formatNodeHeaders(withStats bool) map[string]string {
-	nameW := 0
-	for _, name := range u.order {
-		nameW = max(nameW, len(name))
-	}
 	out := make(map[string]string, len(u.order))
 	for _, name := range u.order {
 		icon, state, clock, detail := u.nodeHeaderCols(u.nodes[name], withStats)
-		line := fmt.Sprintf("%s %s %s %s", icon, styleBold.Render(fmt.Sprintf("%-*s", nameW, name)), state, styleDim.Render(glyphClock+" "+clock))
+		line := fmt.Sprintf("%s %s %s %s", icon, styleBold.Render(name), state, styleDim.Render(glyphClock+" "+clock))
 		if detail != "" {
 			line += " " + detail
 		}
@@ -959,22 +954,28 @@ func formatClock(d time.Duration) string {
 //
 //	1 deployed, 1 unchanged in 1m31s
 func (u *deployUI) formatFinalLocked(width int) []string {
+	// Same frame as the live view: ┏━/┣━ per host, ┃ down its diff, ┗━ on the total.
+	bar := frameStyle.Render("┃")
 	var lines []string
-	for _, sec := range u.finalSectionsLocked() {
-		if sec.diff != nil && len(lines) > 0 && lines[len(lines)-1] != "" {
-			lines = append(lines, "")
+	for i, sec := range u.finalSectionsLocked() {
+		corner := "┣━"
+		if i == 0 {
+			corner = "┏━"
 		}
-		lines = append(lines, sec.header)
-		if sec.diff != nil {
-			lines = append(lines, formatDiffLines(sec.diff, width, "")...)
-			lines = append(lines, "")
+		lines = append(lines, frameStyle.Render(corner)+" "+sec.header)
+		if sec.diff == nil {
+			continue
+		}
+		for _, l := range formatDiffLines(sec.diff, max(0, width-3), "") {
+			if l == "" {
+				lines = append(lines, bar)
+			} else {
+				lines = append(lines, bar+"  "+l)
+			}
 		}
 	}
 	if summary := u.formatFinalSummaryLocked(); summary != "" {
-		if len(lines) > 0 && lines[len(lines)-1] != "" {
-			lines = append(lines, "")
-		}
-		lines = append(lines, summary)
+		lines = append(lines, frameStyle.Render("┗━")+" "+summary)
 	}
 	for i, l := range lines {
 		lines[i] = fitSingleLine(l, width)
