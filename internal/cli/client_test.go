@@ -212,3 +212,70 @@ func TestActivityRows(t *testing.T) {
 		}
 	}
 }
+
+func TestPlainDeployUIForCI(t *testing.T) {
+	t.Setenv("GITHUB_ACTIONS", "true")
+	t.Setenv("NO_COLOR", "1")
+	summary := filepath.Join(t.TempDir(), "summary.md")
+	t.Setenv("GITHUB_STEP_SUMMARY", summary)
+
+	var buf bytes.Buffer
+	ui := newDeployUI(&buf)
+	act := func(a ...protocol.ActiveBuild) *[]protocol.ActiveBuild { return &a }
+	events := []protocol.Event{
+		{Phase: protocol.PhaseFetch, Msg: "fetching repository"},
+		{Phase: protocol.PhaseFetch, Status: "ok", Msg: "resolved commit 43a1c25b8779"},
+		{Node: "beef", Phase: protocol.PhaseEval, Msg: "evaluating darwinConfigurations.beef"},
+		{Node: "prattle", Phase: protocol.PhaseEval, Msg: "evaluating nixosConfigurations.prattle"},
+		{Node: "beef", Phase: protocol.PhaseEval, Status: "skipped", Msg: "unchanged", DurationMS: 13100},
+		{Node: "prattle", Phase: protocol.PhaseEval, Msg: "drv changed: x"},
+		{Node: "prattle", Phase: protocol.PhaseRoute, Msg: "building on prattle (builder role)"},
+		{Node: "prattle", Phase: protocol.PhaseBuild, Msg: "building etc", Active: act(protocol.ActiveBuild{Kind: "build", Name: "etc"})},
+		{Node: "prattle", Phase: protocol.PhaseBuild, Msg: "building etc (buildPhase)", Active: act(protocol.ActiveBuild{Kind: "build", Name: "etc", Phase: "buildPhase"})},
+		{Node: "prattle", Phase: protocol.PhaseBuild, Active: act(
+			protocol.ActiveBuild{Kind: "build", Name: "etc", Status: "done", ElapsedMS: 2000},
+			protocol.ActiveBuild{Kind: "fetch", Name: "go-1.25", Status: "done", BytesDone: 1 << 20},
+		), BuildStats: &protocol.BuildStats{Done: 1, Expected: 1, FetchDone: 1, FetchExpected: 1}},
+		{Node: "prattle", Phase: protocol.PhaseBuild, Active: act(protocol.ActiveBuild{Kind: "build", Name: "etc", Status: "done", ElapsedMS: 2000})},
+		{Node: "prattle", Phase: protocol.PhaseBuild, Status: "ok", Msg: "built 1 derivations -> birh7mcjmqblqli2i1hlg1h3fm163rar-nixos-system-prattle"},
+		{Node: "prattle", Phase: protocol.PhaseActivate, Msg: "starting detached activation"},
+		{Node: "prattle", Phase: protocol.PhaseConfirm, Status: "ok", DurationMS: 49800, Diff: &protocol.ClosureDiff{
+			Updated: []protocol.PackageChange{{Name: "stoker", Status: "changed", Selection: "selected", Versions: []protocol.VersionDiff{{Old: "5b3262a", New: "9f65a6d", OldCount: 1, NewCount: 1}}}},
+			FromPaths: 10, ToPaths: 11, AddedPaths: 2, RemovedPaths: 1,
+		}},
+		{Phase: protocol.PhaseDone, Status: "ok", Msg: "deploy complete"},
+	}
+	for _, ev := range events {
+		ui.HandleEvent(ev)
+	}
+	ui.Close()
+	out := buf.String()
+	t.Log("\n" + out)
+
+	for _, want := range []string{
+		"> Deploying 43a1c25b8779",
+		"beef > eval evaluating darwinConfigurations.beef",
+		"beef unchanged  13s",
+		"prattle ✔ etc ⏱ 2s",
+		"prattle  deployed   50s  ~1",
+		"::group::prattle ~1",
+		"[C*] stoker 5b3262a -> 9f65a6d",
+		"::endgroup::",
+		"1 deployed, 1 unchanged in",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	if strings.Count(out, "✔ etc") != 1 {
+		t.Errorf("finished build should be reported exactly once")
+	}
+	if strings.Contains(out, "go-1.25") {
+		t.Errorf("individual downloads should not be listed in CI output")
+	}
+	md, _ := os.ReadFile(summary)
+	if !strings.Contains(string(md), "| prattle | deployed | 50s | ~1 |") || !strings.Contains(string(md), "<details>") {
+		t.Errorf("unexpected step summary:\n%s", md)
+	}
+	t.Log("\n" + string(md))
+}

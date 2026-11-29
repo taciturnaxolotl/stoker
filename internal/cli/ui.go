@@ -38,8 +38,19 @@ var (
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
 func termWriter(w io.Writer) io.Writer {
-	return colorprofile.NewWriter(w, os.Environ())
+	cw := colorprofile.NewWriter(w, os.Environ())
+	// CI log viewers (GitHub Actions, Forgejo, Woodpecker) render ANSI even though stdout is a pipe.
+	if cw.Profile < colorprofile.ANSI && isCI() && os.Getenv("NO_COLOR") == "" {
+		cw.Profile = colorprofile.ANSI
+	}
+	return cw
 }
+
+func isCI() bool {
+	return os.Getenv("CI") != "" || os.Getenv("GITHUB_ACTIONS") == "true"
+}
+
+func isGitHubActions() bool { return os.Getenv("GITHUB_ACTIONS") == "true" }
 
 func isTTY(w io.Writer) bool {
 	f, ok := w.(*os.File)
@@ -116,7 +127,9 @@ func withSpinner[T any](stderr io.Writer, enabled bool, label string, fn func() 
 
 // deployUI streams log lines into normal terminal scrollback above a live,
 // nom-style frame (┏━ ┃ ┣━ ┗━ ∑) with one section per node. When stdout is
-// not a TTY, it falls back to plain streaming event lines.
+// not a TTY (CI), the frame is replaced by append-only lines: phase changes,
+// one line per finished build, a heartbeat for long builds, and the same final
+// dix block, folded into collapsible groups on GitHub Actions.
 type deployUI struct {
 	rawOut io.Writer
 	out    io.Writer
@@ -127,8 +140,10 @@ type deployUI struct {
 	order       []string
 	nodes       map[string]*nodeProgress
 	fetchMsg    string
+	hasLogs     bool
 	footerLines int
 	frame       int
+	rev         string
 	stopCh      chan struct{}
 	stoppedCh   chan struct{}
 }
@@ -145,6 +160,11 @@ type nodeProgress struct {
 	startedAt  time.Time
 	finished   bool
 	lastLog    string
+
+	// Plain (non-TTY) mode bookkeeping.
+	printedPhase protocol.EventPhase
+	reported     map[string]bool
+	lastPrintAt  time.Time
 }
 
 func newDeployUI(rawOut io.Writer) *deployUI {
@@ -157,16 +177,24 @@ func newDeployUI(rawOut io.Writer) *deployUI {
 	}
 	if ui.tty {
 		_, _ = fmt.Fprint(ui.out, ansiHideCursor)
-		ui.stopCh = make(chan struct{})
-		ui.stoppedCh = make(chan struct{})
-		go ui.tickLoop()
 	}
+	ui.stopCh = make(chan struct{})
+	ui.stoppedCh = make(chan struct{})
+	go ui.tickLoop()
 	return ui
 }
 
+// plainHeartbeat is how long a building node may stay silent in CI logs before
+// we print what it is still working on.
+const plainHeartbeat = 30 * time.Second
+
 func (u *deployUI) tickLoop() {
 	defer close(u.stoppedCh)
-	ticker := time.NewTicker(90 * time.Millisecond)
+	interval := 90 * time.Millisecond
+	if !u.tty {
+		interval = time.Second
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -178,22 +206,63 @@ func (u *deployUI) tickLoop() {
 		case <-ticker.C:
 			u.mu.Lock()
 			u.frame++
-			u.renderFrameLocked(nil, false)
+			if u.tty {
+				u.renderFrameLocked(nil, false)
+			} else {
+				u.renderFrameLocked(u.heartbeatLinesLocked(), false)
+			}
 			u.mu.Unlock()
 		}
 	}
 }
 
 func (u *deployUI) Close() {
-	if !u.tty || u.stopCh == nil {
+	if u.stopCh == nil {
 		return
 	}
 	close(u.stopCh)
 	<-u.stoppedCh
 }
 
+// heartbeatLinesLocked lists still-running builds for nodes that have been
+// quiet in plain mode, so long builds don't look hung in CI.
+func (u *deployUI) heartbeatLinesLocked() []string {
+	var lines []string
+	for _, name := range u.order {
+		np := u.nodes[name]
+		if np.finished || np.phase != protocol.PhaseBuild || time.Since(np.lastPrintAt) < plainHeartbeat {
+			continue
+		}
+		since := time.Since(np.activeAt)
+		var running []string
+		for _, a := range np.active {
+			if a.Status == "" && a.Kind == "build" {
+				running = append(running, formatActivity(a, time.Duration(a.ElapsedMS)*time.Millisecond+since))
+			}
+		}
+		if len(running) == 0 {
+			continue
+		}
+		np.lastPrintAt = time.Now()
+		for _, r := range running {
+			lines = append(lines, styleNode.Render(name)+" "+r)
+		}
+	}
+	return lines
+}
+
 // isProgressLine reports tracker lines that only narrate what the live frame already shows.
+// isLegacyProgress matches the "↑ 1/17  building foo" lines older agents send.
+func isLegacyProgress(msg string) bool {
+	return strings.HasPrefix(msg, "↑ ") || strings.HasPrefix(msg, "↓ ")
+}
+
 func isProgressLine(msg string) bool {
+	if stats, rest, legacy := strings.Cut(msg, "  "); legacy && (strings.HasPrefix(stats, "↑ ") || strings.HasPrefix(stats, "↓ ")) {
+		msg = rest
+	} else if strings.HasPrefix(msg, "↑ ") || strings.HasPrefix(msg, "↓ ") {
+		return true
+	}
 	return msg == "" ||
 		strings.HasPrefix(msg, "building ") ||
 		strings.HasPrefix(msg, "fetching ") ||
@@ -201,14 +270,6 @@ func isProgressLine(msg string) bool {
 }
 
 func (u *deployUI) HandleEvent(ev protocol.Event) {
-	if !u.tty {
-		if ev.Phase == protocol.PhaseBuild && ev.Status == "" && ev.Error == "" && ev.Msg == "" {
-			return
-		}
-		renderEventLine(u.out, ev)
-		return
-	}
-
 	u.mu.Lock()
 	defer u.mu.Unlock()
 
@@ -221,10 +282,14 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 			if ev.Status == "ok" {
 				u.fetchMsg = ""
 				rev := strings.TrimPrefix(ev.Msg, "resolved commit ")
+				u.rev = rev
 				line := fmt.Sprintf("%s %s %s", styleOK.Render(">"), "Deploying", styleAccent.Render(rev))
 				scrollLines = append(scrollLines, wrapLines(line, width, "  ")...)
 			} else {
 				u.fetchMsg = ev.Msg
+				if !u.tty && ev.Msg != "" {
+					scrollLines = append(scrollLines, styleDim.Render(ev.Msg))
+				}
 			}
 		case protocol.PhaseDone:
 			u.fetchMsg = ""
@@ -247,6 +312,11 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 		np = &nodeProgress{name: ev.Node, startedAt: time.Now()}
 		u.nodes[ev.Node] = np
 		u.order = append(u.order, ev.Node)
+	}
+
+	var plainLines []string
+	if !u.tty {
+		plainLines = u.plainTransitionsLocked(np, ev)
 	}
 
 	np.phase = ev.Phase
@@ -309,13 +379,13 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 		default:
 			switch {
 			case ev.Phase == protocol.PhaseBuild:
-				if ev.Active != nil && isProgressLine(ev.Msg) {
+				if (ev.Active != nil || isLegacyProgress(ev.Msg)) && isProgressLine(ev.Msg) {
 					break
 				}
 				if formatted, ok := formatLogBody(ev.Msg); ok {
 					emitScroll(formatted)
 				}
-			case ev.Phase == protocol.PhaseActivate && ev.Msg != "":
+			case ev.Phase == protocol.PhaseActivate && ev.Msg != "" && u.tty:
 				emitScroll(stylePhase.Render("activating"))
 			case ev.Phase == protocol.PhaseRoute && ev.Msg != "" && !strings.Contains(ev.Msg, "(builder role)"):
 				emitScroll(ev.Msg)
@@ -323,11 +393,61 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 		}
 	}
 
+	if !u.tty {
+		scrollLines = append(plainLines, scrollLines...)
+		if np.finished && np.printedPhase != "finished" {
+			np.printedPhase = "finished"
+			scrollLines = append(scrollLines, styleNode.Render(np.name)+" "+nodeResult(np))
+		}
+		if len(scrollLines) > 0 {
+			np.lastPrintAt = time.Now()
+		}
+	}
 	u.renderFrameLocked(scrollLines, false)
 }
 
+// plainTransitionsLocked derives append-only CI lines from an event before it
+// is applied: a line per phase change and one per newly finished or failed build.
+func (u *deployUI) plainTransitionsLocked(np *nodeProgress, ev protocol.Event) []string {
+	var lines []string
+	prefix := styleNode.Render(np.name) + " "
+	if ev.Phase != np.printedPhase && np.printedPhase != "finished" && ev.Error == "" && ev.Status == "" {
+		np.printedPhase = ev.Phase
+		line := prefix + styleOK.Render(">") + " " + stylePhase.Render(string(ev.Phase))
+		if ev.Msg != "" && ev.Active == nil && ev.Phase != protocol.PhaseBuild {
+			line += " " + styleDim.Render(cleanBuildSummary(ev.Msg))
+		}
+		lines = append(lines, line)
+	}
+	if ev.Active != nil {
+		if np.reported == nil {
+			np.reported = map[string]bool{}
+		}
+		for _, a := range *ev.Active {
+			key := a.Kind + "\x00" + a.Name + "\x00" + a.Status
+			if a.Status == "" || np.reported[key] {
+				continue
+			}
+			np.reported[key] = true
+			// Individual downloads are too chatty for CI; their totals land on the build summary.
+			if a.Kind != "build" && a.Status == "done" {
+				continue
+			}
+			lines = append(lines, prefix+formatActivity(a, time.Duration(a.ElapsedMS)*time.Millisecond))
+		}
+	}
+	return lines
+}
+
 func (u *deployUI) renderFrameLocked(scrollLines []string, final bool) {
+	if !u.tty {
+		u.renderPlainLocked(scrollLines, final)
+		return
+	}
 	width := terminalWidth(u.rawOut)
+	if len(scrollLines) > 0 {
+		u.hasLogs = true
+	}
 
 	var footer []string
 	if u.fetchMsg != "" && len(u.order) == 0 {
@@ -335,6 +455,9 @@ func (u *deployUI) renderFrameLocked(scrollLines []string, final bool) {
 		footer = append(footer, fitSingleLine(line, width))
 	}
 	if len(u.order) > 0 {
+		if u.hasLogs {
+			footer = append(footer, "")
+		}
 		if final {
 			footer = append(footer, u.formatFinalLocked(width)...)
 		} else {
@@ -372,6 +495,106 @@ func (u *deployUI) renderFrameLocked(scrollLines []string, final bool) {
 	u.footerLines = len(footer)
 }
 
+// renderPlainLocked appends lines for non-TTY output; the final call prints
+// the per-host results, folded into ::group:: sections on GitHub Actions, and
+// writes a Markdown job summary when $GITHUB_STEP_SUMMARY is set.
+func (u *deployUI) renderPlainLocked(lines []string, final bool) {
+	var buf strings.Builder
+	for _, l := range lines {
+		buf.WriteString(l)
+		buf.WriteByte('\n')
+	}
+	if final && len(u.order) > 0 {
+		gha := isGitHubActions()
+		buf.WriteByte('\n')
+		for _, l := range u.hostTableLocked() {
+			buf.WriteString(l + "\n")
+		}
+		for _, name := range u.order {
+			np := u.nodes[name]
+			if np.status != "ok" || np.diff == nil {
+				continue
+			}
+			diffLines := formatDiffLines(np.diff, 0, "")
+			if len(diffLines) == 0 {
+				continue
+			}
+			if gha {
+				// Group titles are plain text in the Actions log viewer.
+				title := name + " " + ansi.Strip(formatDiffCounts(np.diff))
+				buf.WriteString("::group::" + strings.TrimSpace(title) + "\n")
+			} else {
+				buf.WriteString("\n" + styleNode.Render(name) + "\n")
+			}
+			for _, l := range diffLines {
+				buf.WriteString(l + "\n")
+			}
+			if gha {
+				buf.WriteString("::endgroup::\n")
+			}
+		}
+		for _, name := range u.order {
+			np := u.nodes[name]
+			if gha && np.finished && np.status != "ok" && np.status != "skipped" && np.status != "dry_run" {
+				fmt.Fprintf(&buf, "::error title=stoker: %s %s::%s\n", name, firstNonEmpty(np.status, "failed"), ghaEscape(ansi.Strip(np.lastLog)))
+			}
+		}
+		if summary := u.formatFinalSummaryLocked(); summary != "" {
+			buf.WriteString("\n" + summary + "\n")
+		}
+		u.writeStepSummaryLocked()
+	}
+	_, _ = io.WriteString(u.out, buf.String())
+}
+
+func ghaEscape(s string) string {
+	return strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A").Replace(s)
+}
+
+// writeStepSummaryLocked appends a Markdown deploy report to the GitHub job summary page.
+func (u *deployUI) writeStepSummaryLocked() {
+	path := os.Getenv("GITHUB_STEP_SUMMARY")
+	if path == "" {
+		return
+	}
+	var b strings.Builder
+	b.WriteString("### stoker deploy")
+	if u.rev != "" {
+		fmt.Fprintf(&b, " `%s`", u.rev)
+	}
+	b.WriteString("\n\n| host | result | time | changes |\n|---|---|---|---|\n")
+	for _, name := range u.order {
+		np := u.nodes[name]
+		result, dur := ansi.Strip(nodeState(np)), nodeDuration(np)
+		changes := ansi.Strip(formatDiffCounts(np.diff))
+		fmt.Fprintf(&b, "| %s | %s | %s | %s |\n", name, result, dur, changes)
+	}
+	for _, name := range u.order {
+		np := u.nodes[name]
+		if np.status != "ok" || np.diff == nil {
+			continue
+		}
+		lines := formatDiffLines(np.diff, 0, "")
+		if len(lines) == 0 {
+			continue
+		}
+		fmt.Fprintf(&b, "\n<details><summary><b>%s</b> %s</summary>\n\n```\n", name, ansi.Strip(formatDiffCounts(np.diff)))
+		for _, l := range lines {
+			b.WriteString(ansi.Strip(l) + "\n")
+		}
+		b.WriteString("```\n\n</details>\n")
+	}
+	if summary := u.formatFinalSummaryLocked(); summary != "" {
+		b.WriteString("\n" + ansi.Strip(summary) + "\n")
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.WriteString(b.String())
+}
+
 // nom frame glyphs and colors (nix-output-monitor lib/NOM/Print.hs).
 const (
 	glyphRunning = "⏵"
@@ -381,7 +604,6 @@ const (
 	glyphDown    = "↓"
 	glyphUp      = "↑"
 	glyphClock   = "⏱"
-	glyphSum     = "∑"
 )
 
 var (
@@ -430,10 +652,60 @@ func (u *deployUI) formatLiveFrameLocked(width int) []string {
 		}
 	}
 
-	cells := statCells(&total)
+	// One host: its build counters live on the closing line. Several hosts:
+	// each header already has its counters, so close with a per-host tally.
+	var cells []string
+	if multi {
+		cells = u.hostTallyLocked()
+	} else {
+		cells = statCells(&total)
+	}
 	cells = append(cells, styleDim.Render(glyphClock+" "+formatClock(time.Since(u.startedAt))))
-	lines = append(lines, fitSingleLine(frameStyle.Render("┗━")+" "+glyphSum+" "+strings.Join(cells, styleDim.Render(" │ ")), width))
+	lines = append(lines, fitSingleLine(frameStyle.Render("┗━")+" "+strings.Join(cells, styleDim.Render(" │ ")), width))
 	return lines
+}
+
+// hostTallyLocked counts hosts by phase or outcome, e.g. "2 building", "1 deployed".
+func (u *deployUI) hostTallyLocked() []string {
+	type bucket struct {
+		label string
+		style lipgloss.Style
+		n     int
+	}
+	var buckets []*bucket
+	index := map[string]*bucket{}
+	for _, name := range u.order {
+		np := u.nodes[name]
+		label, st := string(np.phase), stylePhase
+		if np.phase == protocol.PhaseBuild {
+			label = "building"
+		}
+		if np.finished {
+			label = ansi.Strip(nodeState(np))
+			st = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
+			switch np.status {
+			case "ok":
+				st = styleOK
+			case "skipped":
+			case "dry_run":
+				st = styleWarn
+			default:
+				st = styleErr
+			}
+		}
+		b := index[label]
+		if b == nil {
+			b = &bucket{label: label, style: st}
+			index[label] = b
+			buckets = append(buckets, b)
+		}
+		b.n++
+	}
+	cells := make([]string, len(buckets))
+	for i, b := range buckets {
+		cells[i] = b.style.Render(fmt.Sprintf("%d %s", b.n, b.label))
+	}
+	return cells
 }
 
 func (u *deployUI) activeNodeCountLocked() int {
@@ -634,30 +906,57 @@ func formatClock(d time.Duration) string {
 	}
 }
 
-// formatFinalLocked prints per-node results with dix-style package diffs and a
-// nom-style closing line.
+// formatFinalLocked prints the deploy result: an aligned host table, each
+// changed host's dix block, and a one-line total.
+//
+//	beef        deployed    33s  ~1
+//	terebithia  unchanged    9s
+//
+//	beef
+//	CHANGED (1)
+//	[C.] stoker 9f65a6d -> e97e598
+//
+//	1 deployed, 1 unchanged in 1m31s
 func (u *deployUI) formatFinalLocked(width int) []string {
-	var lines []string
-	for i, name := range u.order {
+	lines := u.hostTableLocked()
+	for _, name := range u.order {
 		np := u.nodes[name]
-		var diffLines []string
-		if np.status == "ok" && np.diff != nil {
-			diffLines = formatDiffLines(np.diff, width, "")
+		if np.status != "ok" || np.diff == nil {
+			continue
 		}
-		// Hosts with a diff block get a blank line on both sides; bare status lines stay packed.
-		if i > 0 && len(diffLines) > 0 && lines[len(lines)-1] != "" {
-			lines = append(lines, "")
-		}
-		lines = append(lines, fitSingleLine(u.formatNodeFinalHeader(np), width))
-		if len(diffLines) > 0 {
+		if diffLines := formatDiffLines(np.diff, width, ""); len(diffLines) > 0 {
+			lines = append(lines, "", styleNode.Render(name))
 			lines = append(lines, diffLines...)
-			if i < len(u.order)-1 {
-				lines = append(lines, "")
-			}
 		}
 	}
 	if summary := u.formatFinalSummaryLocked(); summary != "" {
-		lines = append(lines, "", fitSingleLine(summary, width))
+		lines = append(lines, "", summary)
+	}
+	for i, l := range lines {
+		lines[i] = fitSingleLine(l, width)
+	}
+	return lines
+}
+
+func (u *deployUI) hostTableLocked() []string {
+	nameW, stateW, durW := 0, 0, 0
+	for _, name := range u.order {
+		np := u.nodes[name]
+		nameW = max(nameW, len(name))
+		stateW = max(stateW, lipgloss.Width(nodeState(np)))
+		durW = max(durW, len(nodeDuration(np)))
+	}
+	lines := make([]string, 0, len(u.order))
+	for _, name := range u.order {
+		np := u.nodes[name]
+		state := nodeState(np)
+		line := styleNode.Render(fmt.Sprintf("%-*s", nameW, name)) + "  " +
+			state + strings.Repeat(" ", stateW-lipgloss.Width(state)) + "  " +
+			styleDim.Render(fmt.Sprintf("%*s", durW, nodeDuration(np)))
+		if c := formatDiffCounts(np.diff); c != "" && np.status == "ok" {
+			line += "  " + c
+		}
+		lines = append(lines, strings.TrimRight(line, " "))
 	}
 	return lines
 }
@@ -681,57 +980,51 @@ func (u *deployUI) formatFinalSummaryLocked() string {
 	}
 
 	var parts []string
-	if deployed > 0 {
-		parts = append(parts, styleOK.Render(fmt.Sprintf("%s %d deployed", glyphDone, deployed)))
+	add := func(n int, st lipgloss.Style, label string) {
+		if n > 0 {
+			parts = append(parts, st.Render(fmt.Sprintf("%d %s", n, label)))
+		}
 	}
-	if dryRun > 0 {
-		parts = append(parts, styleWarn.Render(fmt.Sprintf("○ %d would deploy", dryRun)))
-	}
-	if unchanged > 0 {
-		parts = append(parts, styleDim.Render(fmt.Sprintf("· %d unchanged", unchanged)))
-	}
-	if canceled > 0 {
-		parts = append(parts, styleWarn.Render(fmt.Sprintf("%s %d canceled", glyphPlanned, canceled)))
-	}
-	if failed > 0 {
-		parts = append(parts, styleErr.Render(fmt.Sprintf("%s %d failed", glyphWarn, failed)))
-	}
+	add(deployed, styleOK, "deployed")
+	add(dryRun, styleWarn, "would deploy")
+	add(unchanged, styleDim, "unchanged")
+	add(canceled, styleWarn, "canceled")
+	add(failed, styleErr, "failed")
 	if len(parts) == 0 {
 		return ""
 	}
-
-	now := time.Now()
-	elapsed := formatClock(now.Sub(u.startedAt))
-	var end string
-	switch {
-	case failed > 0 || canceled > 0:
-		end = styleErrDim.Render(fmt.Sprintf("Exited at %s after %s", now.Format("15:04:05"), elapsed))
-	default:
-		end = styleOK.Render(fmt.Sprintf("Finished at %s after %s", now.Format("15:04:05"), elapsed))
-	}
-	sep := styleDim.Render(" │ ")
-	return glyphSum + " " + strings.Join(parts, sep) + sep + end
+	return strings.Join(parts, styleDim.Render(", ")) + styleDim.Render(" in "+formatClock(time.Since(u.startedAt)))
 }
 
-func (u *deployUI) formatNodeFinalHeader(np *nodeProgress) string {
-	var state string
+// nodeState is a node's outcome as a single colored word.
+func nodeState(np *nodeProgress) string {
 	switch {
 	case !np.finished:
-		state = styleWarn.Render(glyphPlanned + " canceled")
+		return styleWarn.Render("canceled")
 	case np.status == "ok":
-		state = styleOK.Render(glyphDone + " done")
+		return styleOK.Render("deployed")
 	case np.status == "skipped":
-		state = styleDim.Render("· unchanged")
+		return styleDim.Render("unchanged")
 	case np.status == "dry_run":
-		state = styleWarn.Render("○ dry-run")
+		return styleWarn.Render("would deploy")
 	default:
-		state = styleErr.Render(glyphWarn + " " + firstNonEmpty(np.status, "failed"))
+		return styleErr.Render(strings.ReplaceAll(firstNonEmpty(np.status, "failed"), "_", " "))
 	}
-	dur := ""
-	if np.durationMS > 0 {
-		dur = "  " + styleDim.Render(glyphClock+" "+formatClock(time.Duration(np.durationMS)*time.Millisecond))
+}
+
+func nodeDuration(np *nodeProgress) string {
+	if np.durationMS <= 0 {
+		return ""
 	}
-	return fmt.Sprintf("%s %s  %s%s", styleOK.Render(">"), styleNode.Render(np.name), state, dur)
+	return formatClock(time.Duration(np.durationMS) * time.Millisecond)
+}
+
+// nodeResult is the outcome plus duration, e.g. "deployed  49s".
+func nodeResult(np *nodeProgress) string {
+	if d := nodeDuration(np); d != "" {
+		return nodeState(np) + "  " + styleDim.Render(d)
+	}
+	return nodeState(np)
 }
 
 func formatDiffCounts(d *protocol.ClosureDiff) string {
