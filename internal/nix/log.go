@@ -47,6 +47,7 @@ type BuildProgress struct {
 	Line   string
 	Active *[]protocol.ActiveBuild
 	Stats  *protocol.BuildStats
+	Graph  *protocol.BuildGraph
 }
 
 // LogTracker turns `nix --log-format internal-json` stderr lines into nom-style
@@ -57,6 +58,13 @@ type LogTracker struct {
 	finished []protocol.ActiveBuild // newest last
 	builtCnt int
 	lastEmit time.Time
+
+	// Derivations announced in "these N derivations will be built:" blocks.
+	readDrv      func(string) ([]byte, error)
+	planned      []string
+	plannedSet   map[string]bool
+	collecting   bool
+	graphPending bool
 
 	buildsActID    int64
 	copyPathsActID int64
@@ -69,6 +77,7 @@ type LogTracker struct {
 type activity struct {
 	kind      string
 	name      string
+	drv       string
 	phase     string
 	host      string
 	started   time.Time
@@ -77,7 +86,7 @@ type activity struct {
 }
 
 func NewLogTracker() *LogTracker {
-	return &LogTracker{now: time.Now, acts: make(map[int64]*activity)}
+	return &LogTracker{now: time.Now, acts: make(map[int64]*activity), readDrv: defaultReadDrv, plannedSet: map[string]bool{}}
 }
 
 func (t *LogTracker) BuiltCount() int { return t.builtCnt }
@@ -106,6 +115,7 @@ func (t *LogTracker) Active() []protocol.ActiveBuild {
 		out = append(out, protocol.ActiveBuild{
 			Kind:      a.kind,
 			Name:      a.name,
+			Drv:       a.drv,
 			Phase:     a.phase,
 			Host:      a.host,
 			ElapsedMS: now.Sub(a.started).Milliseconds(),
@@ -150,7 +160,38 @@ func (t *LogTracker) Stats() *protocol.BuildStats {
 func (t *LogTracker) update(line string) (BuildProgress, bool) {
 	t.lastEmit = t.now()
 	s := t.Active()
-	return BuildProgress{Line: line, Active: &s, Stats: t.Stats()}, true
+	return BuildProgress{Line: line, Active: &s, Stats: t.Stats(), Graph: t.takeGraph()}, true
+}
+
+// takeGraph returns the dependency graph once after new planned derivations
+// were announced, so it rides along on the next update instead of every one.
+func (t *LogTracker) takeGraph() *protocol.BuildGraph {
+	if !t.graphPending {
+		return nil
+	}
+	t.graphPending = false
+	return buildGraph(t.planned, t.readDrv)
+}
+
+// collectPlanned handles Nix's pre-build listing: a header message followed by
+// one message per indented store path. It reports whether msg was consumed.
+func (t *LogTracker) collectPlanned(msg string) bool {
+	plain := strings.TrimSpace(ansiRe.ReplaceAllString(msg, ""))
+	switch {
+	case strings.HasPrefix(plain, "these ") && strings.HasSuffix(plain, "will be built:"),
+		strings.HasPrefix(plain, "this derivation will be built:"):
+		t.collecting = true
+		return true
+	case t.collecting && strings.HasPrefix(msg, "  /nix/store/") && strings.HasSuffix(plain, ".drv"):
+		if !t.plannedSet[plain] {
+			t.plannedSet[plain] = true
+			t.planned = append(t.planned, plain)
+			t.graphPending = true
+		}
+		return true
+	}
+	t.collecting = false
+	return false
 }
 
 // ParseEvent consumes one stderr line and returns a BuildProgress update if the UI should refresh.
@@ -180,7 +221,7 @@ func (t *LogTracker) ParseEvent(line string) (BuildProgress, bool) {
 			t.copyPathsActID = ev.ID
 		case actBuild:
 			name := extractDrvName(ev.Fields, ev.Text)
-			t.acts[ev.ID] = &activity{kind: "build", name: name, host: fieldHost(ev.Fields, 1), started: t.now()}
+			t.acts[ev.ID] = &activity{kind: "build", name: name, drv: fieldString(ev.Fields, 0), host: fieldHost(ev.Fields, 1), started: t.now()}
 			t.builtCnt++
 			return t.update("building " + name)
 		case actCopyPath:
@@ -213,6 +254,7 @@ func (t *LogTracker) ParseEvent(line string) (BuildProgress, bool) {
 		t.pushFinished(protocol.ActiveBuild{
 			Kind:      a.kind,
 			Name:      a.name,
+			Drv:       a.drv,
 			Host:      a.host,
 			Status:    "done",
 			ElapsedMS: t.now().Sub(a.started).Milliseconds(),
@@ -250,6 +292,9 @@ func (t *LogTracker) ParseEvent(line string) (BuildProgress, bool) {
 		}
 
 	case "msg":
+		if ev.Level <= 3 && t.collectPlanned(ev.Msg) {
+			break
+		}
 		msg := strings.TrimSpace(ev.Msg)
 		if msg == "" || ev.Level > 1 {
 			break
@@ -259,8 +304,8 @@ func (t *LogTracker) ParseEvent(line string) (BuildProgress, bool) {
 			if strings.Contains(msg, "dependencies of derivation") {
 				break
 			}
-			if name := failedDrvName(msg); name != "" {
-				t.markFailed(name)
+			if drv := failedDrv(msg); drv != "" {
+				t.markFailed(drv)
 				p, _ := t.update(msg)
 				return p, true
 			}
@@ -286,21 +331,22 @@ func (t *LogTracker) pushFinished(f protocol.ActiveBuild) {
 	}
 }
 
-func (t *LogTracker) markFailed(name string) {
+func (t *LogTracker) markFailed(drv string) {
+	name := shortDrvLabel(drv)
 	for id, a := range t.acts {
-		if a.kind == "build" && a.name == name {
+		if a.kind == "build" && (a.drv == drv || a.name == name) {
 			delete(t.acts, id)
-			t.pushFinished(protocol.ActiveBuild{Kind: "build", Name: name, Host: a.host, Phase: a.phase, Status: "failed", ElapsedMS: t.now().Sub(a.started).Milliseconds()})
+			t.pushFinished(protocol.ActiveBuild{Kind: "build", Name: name, Drv: a.drv, Host: a.host, Phase: a.phase, Status: "failed", ElapsedMS: t.now().Sub(a.started).Milliseconds()})
 			return
 		}
 	}
 	for i := range t.finished {
-		if t.finished[i].Kind == "build" && t.finished[i].Name == name {
+		if t.finished[i].Kind == "build" && (t.finished[i].Drv == drv || t.finished[i].Name == name) {
 			t.finished[i].Status = "failed"
 			return
 		}
 	}
-	t.pushFinished(protocol.ActiveBuild{Kind: "build", Name: name, Status: "failed"})
+	t.pushFinished(protocol.ActiveBuild{Kind: "build", Name: name, Drv: drv, Status: "failed"})
 }
 
 var (
@@ -308,12 +354,13 @@ var (
 	ansiRe      = regexp.MustCompile(`\x1b\[[0-9;]*m`)
 )
 
-func failedDrvName(msg string) string {
+// failedDrv extracts the .drv path from a Nix build-failure message.
+func failedDrv(msg string) string {
 	m := failedDrvRe.FindStringSubmatch(ansiRe.ReplaceAllString(msg, ""))
 	if m == nil {
 		return ""
 	}
-	return shortDrvLabel(cmp.Or(m[1], m[2]))
+	return cmp.Or(m[1], m[2])
 }
 
 func isNoisyGitLine(s string) bool {

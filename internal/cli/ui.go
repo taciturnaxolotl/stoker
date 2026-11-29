@@ -156,6 +156,8 @@ type nodeProgress struct {
 	diff       *protocol.ClosureDiff
 	active     []protocol.ActiveBuild
 	activeAt   time.Time
+	graph      *protocol.BuildGraph
+	drvs       map[string]protocol.ActiveBuild
 	durationMS int64
 	startedAt  time.Time
 	finished   bool
@@ -326,6 +328,10 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 	if ev.Active != nil {
 		np.active = *ev.Active
 		np.activeAt = time.Now()
+		np.noteDrvStates(np.active)
+	}
+	if ev.Graph != nil {
+		np.graph = ev.Graph
 	}
 	if ev.BuildStats != nil {
 		np.buildStats = ev.BuildStats
@@ -639,7 +645,7 @@ func (u *deployUI) formatLiveFrameLocked(width int) []string {
 		}
 		lines = append(lines, fitSingleLine(frameStyle.Render(corner)+" "+headers[name], width))
 		if !np.finished {
-			for _, row := range u.formatActivityRows(np, maxRows) {
+			for _, row := range u.formatActivityRows(np, maxRows, len(u.order) == 1) {
 				lines = append(lines, fitSingleLine(frameStyle.Render("┃")+"  "+row, width))
 			}
 		}
@@ -776,11 +782,22 @@ func (u *deployUI) formatNodeHeaders(withStats bool) map[string]string {
 
 // formatActivityRows renders running builds and transfers, then recently
 // finished ones, nom-style, capped at maxRows.
-func (u *deployUI) formatActivityRows(np *nodeProgress, maxRows int) []string {
+func (u *deployUI) formatActivityRows(np *nodeProgress, maxRows int, alone bool) []string {
 	since := time.Since(np.activeAt)
 	var rows []string
 	shown := 0
-	for _, a := range np.active {
+	active := np.active
+	if np.graph != nil && len(np.graph.Nodes) > 0 && np.phase == protocol.PhaseBuild {
+		// The graph replaces the flat build list; transfers still get their own rows.
+		graphRows := maxRows
+		if alone {
+			graphRows = max(maxRows, 12)
+		}
+		rows = formatGraphRows(np, graphRows, time.Now())
+		active = slices.DeleteFunc(slices.Clone(active), func(a protocol.ActiveBuild) bool { return a.Kind == "build" })
+		maxRows = max(2, maxRows/3)
+	}
+	for _, a := range active {
 		if shown >= maxRows {
 			break
 		}
@@ -795,7 +812,7 @@ func (u *deployUI) formatActivityRows(np *nodeProgress, maxRows int) []string {
 		shown++
 	}
 	running := 0
-	for _, a := range np.active {
+	for _, a := range active {
 		if a.Status == "" {
 			running++
 		}

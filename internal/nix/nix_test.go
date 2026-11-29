@@ -252,6 +252,58 @@ func TestParsePathInfoJSONAndSizes(t *testing.T) {
 	}
 }
 
+func TestParseInputDrvs(t *testing.T) {
+	aterm := `Derive([("out","/nix/store/aaaa-root","","")],[("/nix/store/bbbb-mid-2.0.drv",["out"]),("/nix/store/cccc-other-3.0.drv",["dev","out"])],["/nix/store/dddd-src"],"x86_64-linux","/bin/sh",["-c","echo \"(x)\""],[("name","root")])`
+	got, err := parseInputDrvs(aterm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0] != "/nix/store/bbbb-mid-2.0.drv" || got[1] != "/nix/store/cccc-other-3.0.drv" {
+		t.Fatalf("parseInputDrvs = %v", got)
+	}
+}
+
+func TestLogTrackerBuildsGraphFromPlan(t *testing.T) {
+	p := func(n string) string { return "/nix/store/" + strings.Repeat("0", 32) + "-" + n + ".drv" }
+	drvs := map[string]string{
+		p("leaf-1.0"):    `Derive([("out","/nix/store/x","","")],[],[],"s","b",[],[])`,
+		p("mid-2.0"):     `Derive([("out","/nix/store/x","","")],[("` + p("leaf-1.0") + `",["out"]),("` + p("bash-5.2") + `",["out"])],[],"s","b",[],[])`,
+		p("root-system"): `Derive([("out","/nix/store/x","","")],[("` + p("mid-2.0") + `",["out"])],[],"s","b",[],[])`,
+	}
+	tr := NewLogTracker()
+	tr.readDrv = func(path string) ([]byte, error) { return []byte(drvs[path]), nil }
+
+	lines := []string{
+		`@nix {"action":"msg","level":3,"msg":"these \u001b[35;1m3\u001b[0m derivations will be built:"}`,
+		`@nix {"action":"msg","level":3,"msg":"  ` + p("leaf-1.0") + `"}`,
+		`@nix {"action":"msg","level":3,"msg":"  ` + p("mid-2.0") + `"}`,
+		`@nix {"action":"msg","level":3,"msg":"  ` + p("root-system") + `"}`,
+	}
+	for _, l := range lines {
+		if ev, ok := tr.ParseEvent(l); ok {
+			t.Fatalf("plan listing should not surface as a log line: %+v", ev)
+		}
+	}
+	ev, ok := tr.ParseEvent(`@nix {"action":"start","id":5,"type":105,"fields":["` + p("leaf-1.0") + `","",1,1]}`)
+	if !ok || ev.Graph == nil || len(ev.Graph.Nodes) != 3 {
+		t.Fatalf("expected graph on first update, got %+v", ev.Graph)
+	}
+	byName := map[string][]int{}
+	for _, n := range ev.Graph.Nodes {
+		byName[n.Name] = n.Deps
+	}
+	// bash is already in the store, so the edge to it is dropped.
+	if len(byName["mid-2.0"]) != 1 || len(byName["root-system"]) != 1 || len(byName["leaf-1.0"]) != 0 {
+		t.Fatalf("unexpected edges: %v", byName)
+	}
+	if (*ev.Active)[0].Drv != p("leaf-1.0") {
+		t.Fatalf("running build should carry its drv path: %+v", *ev.Active)
+	}
+	if ev, _ := tr.ParseEvent(`@nix {"action":"stop","id":5}`); ev.Graph != nil {
+		t.Fatalf("graph should only be sent once")
+	}
+}
+
 func TestResolveBinUsesCleanPath(t *testing.T) {
 	dir := t.TempDir()
 	bin := dir + "/fake-nix-tool"

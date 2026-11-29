@@ -278,3 +278,27 @@ func TestPlainDeployUIForCI(t *testing.T) {
 	}
 	t.Log("\n" + string(md))
 }
+
+func TestGraphRowsUpsideDown(t *testing.T) {
+	d := func(n string) string { return "/nix/store/" + strings.Repeat("0", 32) + "-" + n + ".drv" }
+	g := &protocol.BuildGraph{Nodes: []protocol.GraphNode{
+		{Drv: d("system"), Name: "system", Deps: []int{1, 3}},
+		{Drv: d("etc"), Name: "etc", Deps: []int{2, 3}},
+		{Drv: d("stoker-1"), Name: "stoker-1"},
+		{Drv: d("units"), Name: "units"},
+	}}
+	np := &nodeProgress{graph: g, activeAt: time.Now(), active: []protocol.ActiveBuild{
+		{Kind: "build", Name: "stoker-1", Drv: d("stoker-1"), Phase: "buildPhase", ElapsedMS: 3000},
+	}}
+	np.noteDrvStates(np.active)
+	got := ansi.Strip(strings.Join(formatGraphRows(np, 10, np.activeAt), "\n"))
+	want := strings.Join([]string{
+		"┌─ ⏸ units",
+		"│  ┌─ ⏵ stoker-1 (buildPhase) ⏱ 3s",
+		"├─ ⏸ etc waiting for 1 ⏵ 1 ⏸",
+		"⏸ system waiting for 1 ⏵ 2 ⏸",
+	}, "\n")
+	if got != want {
+		t.Fatalf("graph rows:\n%s\nwant:\n%s", got, want)
+	}
+}

@@ -187,6 +187,7 @@ type FleetStatusResponse struct {
 type ActiveBuild struct {
 	Kind   string `json:"kind"` // "build", "fetch" (download), or "upload"
 	Name   string `json:"name"`
+	Drv    string `json:"drv,omitempty"` // .drv path for builds; keys into BuildGraph
 	Phase  string `json:"phase,omitempty"`
 	Host   string `json:"host,omitempty"`   // remote builder or substituter, empty for local
 	Status string `json:"status,omitempty"` // "" running, "done", or "failed"
@@ -194,6 +195,19 @@ type ActiveBuild struct {
 	ElapsedMS int64 `json:"elapsed_ms,omitempty"`
 	BytesDone int64 `json:"bytes_done,omitempty"`
 	BytesExp  int64 `json:"bytes_expected,omitempty"`
+}
+
+// BuildGraph is the set of derivations a build will realise and how they
+// depend on each other, read from the .drv files on the building host.
+type BuildGraph struct {
+	Nodes []GraphNode `json:"nodes"`
+}
+
+// GraphNode is one planned derivation; Deps index into BuildGraph.Nodes.
+type GraphNode struct {
+	Drv  string `json:"drv"`
+	Name string `json:"name"`
+	Deps []int  `json:"deps,omitempty"`
 }
 
 // BuildStats holds structured nom-style build and fetch progress counters.
@@ -218,6 +232,7 @@ type Event struct {
 	Diff       *ClosureDiff   `json:"diff,omitempty"`
 	Active     *[]ActiveBuild `json:"active,omitempty"`
 	BuildStats *BuildStats    `json:"build_stats,omitempty"`
+	Graph      *BuildGraph    `json:"graph,omitempty"`
 	Error      string         `json:"error,omitempty"`
 }
 
@@ -267,6 +282,7 @@ type BuildEvent struct {
 	Line       string         `json:"line,omitempty"`
 	Active     *[]ActiveBuild `json:"active,omitempty"`
 	BuildStats *BuildStats    `json:"build_stats,omitempty"`
+	Graph      *BuildGraph    `json:"graph,omitempty"`
 	OutPath    string         `json:"out_path,omitempty"`
 	DrvPath    string         `json:"drv_path,omitempty"`
 	BuiltDrvs  int            `json:"built_drvs,omitempty"`
