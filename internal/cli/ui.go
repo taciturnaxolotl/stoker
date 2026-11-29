@@ -566,7 +566,7 @@ func (u *deployUI) formatNodeFooter(np *nodeProgress, nameW int) string {
 		}
 	case np.status == "ok":
 		icon = styleOK.Render("✓")
-		state = styleOK.Render("ok")
+		state = styleOK.Render("done")
 		if np.diffCounts != "" {
 			state += " " + np.diffCounts
 		}
