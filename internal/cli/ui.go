@@ -245,19 +245,19 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 		np.active = nil
 	}
 
-	emitScroll := func(glyph, body string) {
+	emitScroll := func(body string) {
 		if body == "" || body == np.lastLog {
 			return
 		}
 		np.lastLog = body
-		line := fmt.Sprintf("%s %s %s", glyph, styleNode.Render(ev.Node), body)
+		line := styleNode.Render(ev.Node+">") + " " + body
 		scrollLines = append(scrollLines, wrapLines(line, width, "  ")...)
 	}
 
 	if ev.Error != "" {
 		np.status = firstNonEmpty(ev.Status, "failed")
 		np.finished = true
-		emitScroll(styleErr.Render("✗"), styleErrDim.Render(cleanError(ev.Error)))
+		emitScroll(styleErrDim.Render(cleanError(ev.Error)))
 	} else {
 		switch ev.Status {
 		case "skipped":
@@ -266,38 +266,38 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 		case "dry_run":
 			np.status = "dry_run"
 			np.finished = true
-			emitScroll(styleWarn.Render("○"), styleWarn.Render(cleanBuildSummary(ev.Msg)))
+			emitScroll(styleWarn.Render(cleanBuildSummary(ev.Msg)))
 		case "failed", "rolled_back":
 			np.status = ev.Status
 			np.finished = true
-			emitScroll(styleErr.Render("✗"), styleErrDim.Render(firstNonEmpty(ev.Msg, ev.Status)))
+			emitScroll(styleErrDim.Render(firstNonEmpty(ev.Msg, ev.Status)))
 		case "ok":
 			if ev.Phase == protocol.PhaseConfirm {
 				np.status = "ok"
 				np.finished = true
 			} else if ev.Msg != "" {
-				emitScroll(styleOK.Render("✓"), formatBuildSummary(ev.Msg))
+				emitScroll(formatBuildSummary(ev.Msg))
 			}
 		default:
 			if ev.Phase == protocol.PhaseBuild {
 				if stats, rest := splitBuildStats(ev.Msg); stats != "" {
 					np.stats = stats
 					if rest != "" && ev.Active == nil {
-						if g, formatted, ok := formatLogBody(rest); ok {
-							emitScroll(g, formatted)
+						if formatted, ok := formatLogBody(rest); ok {
+							emitScroll(formatted)
 						}
 					}
 				} else if ev.Active == nil {
-					if g, formatted, ok := formatLogBody(ev.Msg); ok {
-						emitScroll(g, formatted)
+					if formatted, ok := formatLogBody(ev.Msg); ok {
+						emitScroll(formatted)
 					}
 				}
 			} else if ev.Phase == protocol.PhaseDiff {
 				// Diff details are rendered cleanly in the final dix-style summary block.
 			} else if ev.Phase == protocol.PhaseActivate && ev.Msg != "" {
-				emitScroll(styleOK.Render(">"), stylePhase.Render("activating"))
+				emitScroll(stylePhase.Render("activating"))
 			} else if ev.Phase == protocol.PhaseRoute && ev.Msg != "" && !strings.Contains(ev.Msg, "(builder role)") {
-				emitScroll(styleAccent.Render("→"), ev.Msg)
+				emitScroll(ev.Msg)
 			}
 		}
 	}
@@ -408,15 +408,15 @@ func (u *deployUI) formatActiveTreeLocked(width int) []string {
 			if i == shown-1 && !hasOverflow {
 				conn = "└─"
 			}
-			glyph := styleAccent.Render("↑")
+			label := act.Name
 			if act.Kind == "fetch" {
-				glyph = stylePhase.Render("↓")
+				label = stylePhase.Render(act.Name)
 			}
 			phase := ""
 			if act.Phase != "" {
 				phase = " " + styleWarn.Render(act.Phase)
 			}
-			line := fmt.Sprintf("  %s %s %s%s", styleDim.Render(conn), glyph, act.Name, phase)
+			line := fmt.Sprintf("  %s %s%s", styleDim.Render(conn), label, phase)
 			lines = append(lines, fitSingleLine(line, width))
 		}
 		if hasOverflow {
@@ -427,29 +427,24 @@ func (u *deployUI) formatActiveTreeLocked(width int) []string {
 	return lines
 }
 
-// formatLogBody classifies a build log line into a nom-style glyph + styled text.
-func formatLogBody(msg string) (string, string, bool) {
+// formatLogBody cleans and styles a build log line without leading arrows.
+func formatLogBody(msg string) (string, bool) {
 	s := strings.TrimSpace(msg)
 	if s == "" || isNoisyLogLine(s) {
-		return "", "", false
+		return "", false
 	}
-	// Strip legacy nix "building '/nix/store/<32hash>-name.drv'..." format.
 	if strings.HasPrefix(s, "building '/nix/store/") {
 		s = "building " + strings.TrimSuffix(shortStoreName(strings.Trim(strings.TrimPrefix(s, "building "), "'.")), ".drv")
 	}
 	switch {
-	case strings.HasPrefix(s, "building "):
-		return styleAccent.Render("↑"), s, true
-	case strings.HasPrefix(s, "fetching "):
-		return stylePhase.Render("↓"), s, true
 	case strings.HasPrefix(s, "warning:") || strings.HasPrefix(s, "Warning:"):
-		return styleWarn.Render("⚠"), styleWarn.Render(s), true
+		return styleWarn.Render(s), true
 	case strings.HasPrefix(s, "error:") || strings.HasPrefix(s, "Error:"):
-		return styleErr.Render("✗"), styleErrDim.Render(s), true
+		return styleErrDim.Render(s), true
 	case strings.HasPrefix(s, "pushing ") || strings.HasPrefix(s, "cache push"):
-		return styleOK.Render("↑"), cleanBuildSummary(s), true
+		return cleanBuildSummary(s), true
 	default:
-		return styleDim.Render("·"), s, true
+		return s, true
 	}
 }
 

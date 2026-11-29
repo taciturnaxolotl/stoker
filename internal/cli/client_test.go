@@ -87,10 +87,10 @@ func TestUIFormatHelpers(t *testing.T) {
 		t.Fatalf("splitBuildStats = (%q, %q)", stats, rest)
 	}
 
-	if _, _, ok := formatLogBody("remote: Enumerating objects: 55, done."); ok {
+	if _, ok := formatLogBody("remote: Enumerating objects: 55, done."); ok {
 		t.Fatalf("expected noisy git remote line to be filtered")
 	}
-	if _, body, ok := formatLogBody("building '/nix/store/4bpfqpxg441kqfvxy1pn26k99f6ww2yh-stoker-ba6dc52.drv'..."); !ok || !strings.Contains(body, "stoker-ba6dc52") || strings.Contains(body, "/nix/store/") {
+	if body, ok := formatLogBody("building '/nix/store/4bpfqpxg441kqfvxy1pn26k99f6ww2yh-stoker-ba6dc52.drv'..."); !ok || !strings.Contains(body, "stoker-ba6dc52") || strings.Contains(body, "/nix/store/") {
 		t.Fatalf("formatLogBody legacy nix build = (%q, %v)", body, ok)
 	}
 	if got := cleanBuildSummary("built 8 derivations -> qn5gbsf9mz0yv5iffbs3rvb8sr0kanpr-darwin-system-26.05.d31953c"); got != "built 8 derivations → darwin-system-26.05.d31953c" {
