@@ -71,6 +71,17 @@ stoker rollback edge-vps
 stoker history --limit 10
 ```
 
+### Without the coordinator
+
+Agents fetch, evaluate, and build on their own, so a deploy does not need the coordinator to be up. `--direct` drives the agents straight from the CLI, and `--fallback-direct` does that only when the coordinator cannot be reached:
+
+```bash
+stoker deploy --fallback-direct --rev "$SHA" \
+  --nodes-file nodes.json --repo-url https://example.com/fleet.git --push-cache
+```
+
+The agents must allow the caller to write (`auth.allowed_tags`, say `tag:deploy`). With no evaluator on the caller, a direct deploy decides "unchanged" after the agent builds, cannot `--dry-run`, always offloads `light` nodes to their `builder_fallback`, and is not recorded in `stoker history`.
+
 The canonical repo for this is hosted on tangled over at [`https://tangled.org/dunkirk.sh/stoker`](https://tangled.org/dunkirk.sh/stoker)
 
 <p align="center">

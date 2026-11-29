@@ -2,6 +2,7 @@ package coordinator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"path/filepath"
@@ -50,6 +51,7 @@ type ServerOptions struct {
 	HealthClient *http.Client
 	WhoIs        auth.WhoIsClient
 	PollInterval time.Duration
+	History      *HistoryStore
 }
 
 func NewServer(cfg *config.CoordinatorConfig, opts ServerOptions) (*Server, error) {
@@ -80,7 +82,10 @@ func NewServer(cfg *config.CoordinatorConfig, opts ServerOptions) (*Server, erro
 	if poll <= 0 {
 		poll = 1 * time.Second
 	}
-	history := NewHistoryStore(filepath.Join(cfg.StateDir, "history.jsonl"), cfg.HistoryLimit)
+	history := opts.History
+	if history == nil {
+		history = NewHistoryStore(filepath.Join(cfg.StateDir, "history.jsonl"), cfg.HistoryLimit)
+	}
 	return &Server{
 		cfg:          cfg,
 		version:      opts.Version,
@@ -93,6 +98,24 @@ func NewServer(cfg *config.CoordinatorConfig, opts ServerOptions) (*Server, erro
 		active:       make(map[string]*activeNodeRun),
 		pollInterval: poll,
 	}, nil
+}
+
+// PassthroughRepo hands the rev straight to agents, which fetch it themselves.
+type PassthroughRepo struct{}
+
+func (PassthroughRepo) FetchAndResolve(_ context.Context, rev string) (string, string, error) {
+	if rev == "" {
+		return "", "", errors.New("no local checkout to resolve a default branch; pass an explicit rev")
+	}
+	return rev, "", nil
+}
+
+func (PassthroughRepo) ResolveLocal(context.Context, string) (string, error) {
+	return "", errors.New("no local checkout")
+}
+
+func (PassthroughRepo) ReadFileAt(context.Context, string, string) ([]byte, error) {
+	return nil, errors.New("no local checkout")
 }
 
 func (s *Server) Handler() http.Handler {
@@ -255,20 +278,24 @@ func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.WriteHeader(http.StatusOK)
 	nw := protocol.NewNDJSONWriter(w)
-	emit := func(ev protocol.Event) {
+	s.Deploy(r.Context(), req, caller, func(ev protocol.Event) {
 		ev.Timestamp = time.Now().UTC()
 		_ = nw.Write(ev)
-	}
+	})
+}
 
+// Deploy runs a fleet deploy, streaming progress to emit. It always ends with
+// a PhaseDone event whose status is "ok" or "failed".
+func (s *Server) Deploy(ctx context.Context, req protocol.DeployRequest, caller string, emit func(protocol.Event)) {
 	emit(protocol.Event{Phase: protocol.PhaseFetch, Msg: "fetching repository"})
-	sha, flakeRef, err := s.repo.FetchAndResolve(r.Context(), req.Rev)
+	sha, flakeRef, err := s.repo.FetchAndResolve(ctx, req.Rev)
 	if err != nil {
 		emit(protocol.Event{Phase: protocol.PhaseDone, Status: "failed", Error: err.Error()})
 		return
 	}
 	emit(protocol.Event{Phase: protocol.PhaseFetch, Status: "ok", Msg: fmt.Sprintf("resolved commit %s", shortSHA(sha))})
 
-	allNodes, err := s.loadNodes(r.Context(), sha)
+	allNodes, err := s.loadNodes(ctx, sha)
 	if err != nil {
 		emit(protocol.Event{Phase: protocol.PhaseDone, Status: "failed", Error: err.Error()})
 		return
@@ -285,7 +312,7 @@ func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request) {
 
 	var anyFailed atomic.Bool
 	forEachNode(s.cfg.DeployConcurrency, targets, func(node config.NodeConfig) struct{} {
-		if !s.deployNode(r.Context(), node, allNodes, sha, flakeRef, req, caller, emit) {
+		if !s.deployNode(ctx, node, allNodes, sha, flakeRef, req, caller, emit) {
 			anyFailed.Store(true)
 		}
 		return struct{}{}

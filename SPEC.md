@@ -281,6 +281,10 @@ Plain JSON over HTTP/1.1 (Tailscale WireGuard already provides encryption and mu
 ```json
 {"ts":"...","node":"prattle","phase":"eval","msg":"drv changed: /nix/store/..."}
 {"ts":"...","node":"beef","phase":"eval","status":"skipped","msg":"unchanged"}
+{"ts":"...","node":"terebithia","phase":"eval","status":"offline","error":"agent terebithia GET .../status: dial tcp ...: i/o timeout"}
+```
+An `offline` node is one whose agent could not be reached at all. It is a warning, not a failure: the rest of the fleet deploys, the deploy still finishes `ok`, and the node is caught up by the next deploy because drv diffing compares against what it actually runs.
+```json
 {"ts":"...","node":"prattle","phase":"build","msg":"building 12 derivations locally"}
 {"ts":"...","node":"prattle","phase":"diff","added":0,"removed":0,"updated":1,"summary":"crushling: 0.1.0 -> 0.1.1"}
 {"ts":"...","node":"prattle","phase":"activate","msg":"switching generation"}

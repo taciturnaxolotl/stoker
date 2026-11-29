@@ -115,12 +115,15 @@ Point the CLI at your coordinator with --coordinator, STOKER_COORDINATOR, or you
 
 func newDeployCmd() *cobra.Command {
 	cf := &clientFlags{}
+	df := &directFlags{}
 	var (
-		nodes   []string
-		rev     string
-		dryRun  bool
-		force   bool
-		replace bool
+		nodes    []string
+		rev      string
+		dryRun   bool
+		force    bool
+		replace  bool
+		direct   bool
+		fallback bool
 	)
 	cmd := &cobra.Command{
 		Use:     "deploy [node...]",
@@ -129,11 +132,13 @@ func newDeployCmd() *cobra.Command {
 		Example: `  stoker deploy
   stoker deploy --node web1,web2
   stoker deploy --rev main --dry-run
-  stoker deploy --replace web1`,
+  stoker deploy --replace web1
+  stoker deploy --direct --rev $SHA --nodes-file nodes.json --repo-url https://example.com/fleet.git`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			client, err := cf.client()
-			if err != nil {
-				return err
+			if fallback {
+				if err := df.validate(); err != nil {
+					return fmt.Errorf("--fallback-direct: %w", err)
+				}
 			}
 			out := cmd.OutOrStdout()
 			enc := json.NewEncoder(out)
@@ -142,20 +147,33 @@ func newDeployCmd() *cobra.Command {
 				ui = newDeployUI(out)
 				defer ui.Close()
 			}
-
-			ok, err := client.Deploy(cmd.Context(), protocol.DeployRequest{
-				Rev:              rev,
-				Nodes:            slices.Concat(nodes, args),
-				DryRun:           dryRun,
-				Force:            force,
-				CancelInProgress: replace,
-			}, func(ev protocol.Event) {
+			gotEvent := false
+			onEvent := func(ev protocol.Event) {
+				gotEvent = true
 				if cf.asJSON {
 					_ = enc.Encode(ev)
 					return
 				}
 				ui.HandleEvent(ev)
-			})
+			}
+			req := protocol.DeployRequest{
+				Rev:              rev,
+				Nodes:            slices.Concat(nodes, args),
+				DryRun:           dryRun,
+				Force:            force,
+				CancelInProgress: replace,
+			}
+
+			deploy := coordinatorDeploy(cf)
+			if direct {
+				deploy = df.deploy
+			}
+			ok, err := deploy(cmd.Context(), req, onEvent)
+			// Fall back only if the coordinator never started, so nothing deploys twice.
+			if fallback && !gotEvent && protocol.IsUnreachable(err) {
+				onEvent(protocol.Event{Phase: protocol.PhaseFetch, Status: "offline", Msg: "coordinator unreachable; deploying directly to agents", Error: err.Error()})
+				ok, err = df.deploy(cmd.Context(), req, onEvent)
+			}
 			if err != nil {
 				return err
 			}
@@ -172,6 +190,13 @@ func newDeployCmd() *cobra.Command {
 	f.BoolVar(&dryRun, "dry-run", false, "evaluate and show changes without building or activating")
 	f.BoolVar(&force, "force", false, "deploy even if target store path matches current system")
 	f.BoolVar(&replace, "replace", false, "cancel an in-progress eval/build on the target node and supersede it")
+	f.BoolVar(&direct, "direct", false, "skip the coordinator and drive agents directly (needs --rev, --nodes-file, --repo-url)")
+	f.BoolVar(&fallback, "fallback-direct", false, "deploy directly to agents if the coordinator is unreachable")
+	f.StringVar(&df.nodesFile, "nodes-file", "", "JSON or TOML node definitions for direct deploys")
+	f.StringVar(&df.repoURL, "repo-url", "", "flake repository the agents fetch in direct deploys")
+	f.StringVar(&df.agentTok, "agent-token", "", "agent bearer token for direct deploys (or STOKER_AGENT_TOKEN)")
+	f.BoolVar(&df.pushCache, "push-cache", false, "have agents push what they build in direct deploys (like push_cache_on_local_build)")
+	cmd.MarkFlagsMutuallyExclusive("direct", "fallback-direct")
 	return cmd
 }
 

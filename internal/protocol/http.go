@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 )
@@ -102,4 +103,11 @@ func WriteFileAtomic(path string, write func(io.Writer) error) (retErr error) {
 		return err
 	}
 	return os.Rename(tmpPath, path)
+}
+
+// IsUnreachable reports whether a DoHTTP error means no answer at all
+// (refused, timed out, no route) rather than the peer answering with an error.
+func IsUnreachable(err error) bool {
+	var ue *url.Error
+	return errors.As(err, &ue) && !errors.Is(err, context.Canceled)
 }

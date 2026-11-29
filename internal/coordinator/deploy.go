@@ -1,9 +1,11 @@
 package coordinator
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -58,54 +60,61 @@ func (s *Server) deployNode(
 			TriggeredBy: caller,
 		})
 	}
-	fail := func(phase protocol.EventPhase, status, targetPath, drvPath string, diff *protocol.ClosureDiff, errMsg string) bool {
-		if status == "" {
-			status = "failed"
-		}
+	finish := func(phase protocol.EventPhase, status, targetPath, drvPath string, diff *protocol.ClosureDiff, errMsg string) {
 		emit(protocol.Event{Node: node.Name, Phase: phase, Status: status, Error: errMsg, DurationMS: time.Since(start).Milliseconds()})
 		record(status, targetPath, drvPath, diff, errMsg)
+	}
+	fail := func(phase protocol.EventPhase, status, targetPath, drvPath string, diff *protocol.ClosureDiff, errMsg string) bool {
+		finish(phase, cmp.Or(status, "failed"), targetPath, drvPath, diff, errMsg)
 		return false
+	}
+	skip := func(phase protocol.EventPhase) bool {
+		emit(protocol.Event{Node: node.Name, Phase: phase, Status: "skipped", Msg: "unchanged", DurationMS: time.Since(start).Milliseconds()})
+		return true
 	}
 
 	emit(protocol.Event{Node: node.Name, Phase: protocol.PhaseEval, Msg: "evaluating " + node.FlakeAttr})
 
 	var (
-		evalRes nix.EvalResult
-		status  *protocol.AgentStatusResponse
+		evalRes   nix.EvalResult
+		status    *protocol.AgentStatusResponse
+		statusErr error
 	)
 	eg, egctx := errgroup.WithContext(ctx)
 	eg.Go(func() error {
-		var err error
-		evalRes, err = s.nixRunner.EvalToplevel(egctx, flakeRef, node.FlakeAttr)
+		res, err := s.nixRunner.EvalToplevel(egctx, flakeRef, node.FlakeAttr)
+		if errors.Is(err, nix.ErrNoLocalEval) {
+			return nil
+		}
+		evalRes = res
 		return err
 	})
 	eg.Go(func() error {
-		var err error
-		status, err = s.agents.Status(egctx, node)
-		return err
+		status, statusErr = s.agents.Status(egctx, node)
+		return statusErr
 	})
 	if err := eg.Wait(); err != nil {
+		// A box that is down misses this deploy, not the fleet; the next one catches it up.
+		if statusErr != nil && errors.Is(err, statusErr) && ctx.Err() == nil && protocol.IsUnreachable(statusErr) {
+			finish(protocol.PhaseEval, "offline", "", "", nil, statusErr.Error())
+			return true
+		}
 		return fail(protocol.PhaseEval, "failed", "", "", nil, err.Error())
 	}
 
-	if !req.Force && status.CurrentSystem == evalRes.OutPath {
-		emit(protocol.Event{
-			Node:       node.Name,
-			Phase:      protocol.PhaseEval,
-			Status:     "skipped",
-			Msg:        "unchanged",
-			DurationMS: time.Since(start).Milliseconds(),
-		})
-		return true
+	// Without a local evaluator the target is only known once the agent builds it.
+	targetKnown := evalRes.OutPath != ""
+	if targetKnown {
+		if !req.Force && status.CurrentSystem == evalRes.OutPath {
+			return skip(protocol.PhaseEval)
+		}
+		emit(protocol.Event{Node: node.Name, Phase: protocol.PhaseEval, Msg: fmt.Sprintf("drv changed: %s", filepath.Base(evalRes.OutPath))})
 	}
 
-	emit(protocol.Event{
-		Node:  node.Name,
-		Phase: protocol.PhaseEval,
-		Msg:   fmt.Sprintf("drv changed: %s", filepath.Base(evalRes.OutPath)),
-	})
-
 	if req.DryRun {
+		if !targetKnown {
+			return fail(protocol.PhaseEval, "failed", "", "", nil, "dry-run needs a local evaluator; this deploy has none")
+		}
 		emit(protocol.Event{
 			Node:       node.Name,
 			Phase:      protocol.PhaseEval,
@@ -144,6 +153,9 @@ func (s *Server) deployNode(
 		Status: "ok",
 		Msg:    fmt.Sprintf("built %d derivations -> %s", builtDrvs, filepath.Base(outPath)),
 	})
+	if !req.Force && outPath == status.CurrentSystem {
+		return skip(protocol.PhaseBuild)
+	}
 
 	s.setNodePhase(node.Name, deployID, protocol.PhaseActivate)
 	emit(protocol.Event{Node: node.Name, Phase: protocol.PhaseActivate, Msg: "starting detached activation"})
@@ -203,7 +215,6 @@ func (s *Server) chooseBuilder(ctx context.Context, node config.NodeConfig, allN
 	if node.Role != "light" {
 		return node, "builder role", nil
 	}
-
 	unbuilt, dryErr := s.nixRunner.DryRunBuild(ctx, flakeRef, node.FlakeAttr)
 	if ctx.Err() != nil {
 		return config.NodeConfig{}, "", ctx.Err()

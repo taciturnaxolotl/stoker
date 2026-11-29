@@ -281,13 +281,19 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 	if ev.Node == "" {
 		switch ev.Phase {
 		case protocol.PhaseFetch:
-			if ev.Status == "ok" {
+			switch ev.Status {
+			case "offline":
+				scrollLines = append(scrollLines, wrapLines(styleWarn.Render(glyphWarn+" "+ev.Msg), width, "  ")...)
+				if isGitHubActions() {
+					scrollLines = append(scrollLines, "::warning title=stoker: coordinator offline::"+ghaEscape(ev.Msg+"; this deploy is not recorded in stoker history"))
+				}
+			case "ok":
 				u.fetchMsg = ""
 				rev := strings.TrimPrefix(ev.Msg, "resolved commit ")
 				u.rev = rev
 				line := fmt.Sprintf("%s %s %s", styleOK.Render(">"), "Deploying", styleAccent.Render(rev))
 				scrollLines = append(scrollLines, wrapLines(line, width, "  ")...)
-			} else {
+			default:
 				u.fetchMsg = ev.Msg
 				if !u.tty && ev.Msg != "" {
 					scrollLines = append(scrollLines, styleDim.Render(ev.Msg))
@@ -372,7 +378,11 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 	if ev.Error != "" {
 		np.status = firstNonEmpty(ev.Status, "failed")
 		np.finished = true
-		emitScroll(styleErrDim.Render(cleanError(ev.Error)))
+		st := styleErrDim
+		if !outcomeOf(np).failed() {
+			st = styleWarn
+		}
+		emitScroll(st.Render(cleanError(ev.Error)))
 	} else {
 		switch ev.Status {
 		case "skipped":
@@ -550,8 +560,8 @@ func (u *deployUI) renderPlainLocked(lines []string, final bool) {
 		}
 		for _, name := range u.order {
 			np := u.nodes[name]
-			if gha && np.finished && np.status != "ok" && np.status != "skipped" && np.status != "dry_run" {
-				fmt.Fprintf(&buf, "::error title=stoker: %s %s::%s\n", name, firstNonEmpty(np.status, "failed"), ghaEscape(ansi.Strip(np.lastLog)))
+			if o := outcomeOf(np); gha && np.finished && o.annotation != "" {
+				fmt.Fprintf(&buf, "::%s title=stoker: %s %s::%s\n", o.annotation, name, o.state, ghaEscape(ansi.Strip(np.lastLog)))
 			}
 		}
 		if summary := u.formatFinalSummaryLocked(); summary != "" {
@@ -703,17 +713,8 @@ func (u *deployUI) hostTallyLocked() []string {
 			label = "building"
 		}
 		if np.finished {
-			label = ansi.Strip(nodeState(np))
-			st = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
-			switch np.status {
-			case "ok":
-				st = styleOK
-			case "skipped":
-			case "dry_run":
-				st = styleWarn
-			default:
-				st = styleErr
-			}
+			o := outcomeOf(np)
+			label, st = o.word, o.style
 		}
 		b := index[label]
 		if b == nil {
@@ -751,19 +752,12 @@ func (u *deployUI) nodeHeaderCols(np *nodeProgress, withStats bool) (icon, state
 		if withStats && np.buildStats != nil {
 			detail = strings.Join(statCells(np.buildStats), " ")
 		}
-	case np.status == "ok":
-		icon = styleOK.Render(glyphDone)
-		state = styleOK.Render("done")
-		detail = formatDiffCounts(np.diff)
-	case np.status == "skipped":
-		icon = styleDim.Render("·")
-		state = styleDim.Render("unchanged")
-	case np.status == "dry_run":
-		icon = styleWarn.Render("○")
-		state = styleWarn.Render("dry-run")
 	default:
-		icon = styleErr.Render(glyphWarn)
-		state = styleErr.Render(np.status)
+		o := outcomeOf(np)
+		icon, state = o.style.Render(o.icon), o.style.Render(o.state)
+		if np.status == "ok" {
+			detail = formatDiffCounts(np.diff)
+		}
 	}
 	elapsed := time.Duration(np.durationMS) * time.Millisecond
 	if np.durationMS == 0 {
@@ -1020,34 +1014,20 @@ func (u *deployUI) finalSectionsLocked() []finalSection {
 }
 
 func (u *deployUI) formatFinalSummaryLocked() string {
-	var deployed, unchanged, dryRun, canceled, failed int
+	counts := map[string]int{}
+	styles := map[string]lipgloss.Style{}
 	for _, name := range u.order {
-		np := u.nodes[name]
-		switch {
-		case !np.finished:
-			canceled++
-		case np.status == "ok":
-			deployed++
-		case np.status == "skipped":
-			unchanged++
-		case np.status == "dry_run":
-			dryRun++
-		default:
-			failed++
-		}
+		o := outcomeOf(u.nodes[name])
+		counts[o.summaryKey()]++
+		styles[o.summaryKey()] = o.style
 	}
 
 	var parts []string
-	add := func(n int, st lipgloss.Style, label string) {
-		if n > 0 {
-			parts = append(parts, st.Render(fmt.Sprintf("%d %s", n, label)))
+	for _, key := range summaryOrder {
+		if n := counts[key]; n > 0 {
+			parts = append(parts, styles[key].Render(fmt.Sprintf("%d %s", n, key)))
 		}
 	}
-	add(deployed, styleOK, "deployed")
-	add(dryRun, styleWarn, "would deploy")
-	add(unchanged, styleDim, "unchanged")
-	add(canceled, styleWarn, "canceled")
-	add(failed, styleErr, "failed")
 	if len(parts) == 0 {
 		return ""
 	}
@@ -1056,18 +1036,8 @@ func (u *deployUI) formatFinalSummaryLocked() string {
 
 // nodeState is a node's outcome as a single colored word.
 func nodeState(np *nodeProgress) string {
-	switch {
-	case !np.finished:
-		return styleWarn.Render("canceled")
-	case np.status == "ok":
-		return styleOK.Render("deployed")
-	case np.status == "skipped":
-		return styleDim.Render("unchanged")
-	case np.status == "dry_run":
-		return styleWarn.Render("would deploy")
-	default:
-		return styleErr.Render(strings.ReplaceAll(firstNonEmpty(np.status, "failed"), "_", " "))
-	}
+	o := outcomeOf(np)
+	return o.style.Render(o.word)
 }
 
 func nodeDuration(np *nodeProgress) string {
@@ -1712,6 +1682,8 @@ func renderHistoryStatus(status string) string {
 		return styleOK.Render("✓ " + status)
 	case "rolled_back":
 		return styleWarn.Render("↺ " + status)
+	case "offline":
+		return styleWarn.Render("· " + status)
 	default:
 		return styleErr.Render("✗ " + status)
 	}

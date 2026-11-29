@@ -18,6 +18,7 @@ type HistoryStore struct {
 	limit int
 }
 
+// NewHistoryStore keeps history in path; an empty path discards every entry.
 func NewHistoryStore(path string, limit int) *HistoryStore {
 	if limit <= 0 {
 		limit = 50
@@ -26,6 +27,9 @@ func NewHistoryStore(path string, limit int) *HistoryStore {
 }
 
 func (h *HistoryStore) Append(entry protocol.HistoryEntry) error {
+	if h.path == "" {
+		return nil
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -82,6 +86,9 @@ func (h *HistoryStore) LatestByNode() map[string]protocol.HistoryEntry {
 }
 
 func (h *HistoryStore) readLocked() ([]protocol.HistoryEntry, error) {
+	if h.path == "" {
+		return nil, nil
+	}
 	f, err := os.Open(h.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {

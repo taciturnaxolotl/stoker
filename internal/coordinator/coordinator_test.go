@@ -273,6 +273,169 @@ func TestEndToEndDeploySkipAndOffload(t *testing.T) {
 	}
 }
 
+func TestUnreachableAgentIsOfflineNotFailed(t *testing.T) {
+	repoPath, _ := initTestGitRepo(t)
+
+	liveNix := &fakeNix{evalOut: storeNew}
+	liveTS, livePlat := newTestAgent(t, "nixos", storeOld, nil, liveNix)
+
+	// A server that existed and is gone: dials are refused, like a rebooting box.
+	dead := httptest.NewServer(http.NotFoundHandler())
+	deadURL := dead.URL
+	dead.Close()
+
+	cfg := &config.CoordinatorConfig{
+		RepoURL:       repoPath,
+		DefaultBranch: "main",
+		StateDir:      t.TempDir(),
+		AgentToken:    "agent-secret",
+		Auth:          config.AuthConfig{Mode: "none"},
+		Nodes: map[string]config.NodeConfig{
+			"live": {Address: liveTS.URL, System: "x86_64-linux", Platform: "nixos"},
+			"down": {Address: deadURL, System: "x86_64-linux", Platform: "nixos"},
+		},
+	}
+	coordSrv, err := NewServer(cfg, ServerOptions{
+		NixRunner:    &fakeNix{evalOut: storeNew},
+		PollInterval: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("coordinator.NewServer: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	coordSrv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/deploy", nil))
+	var events []protocol.Event
+	if err := protocol.ReadNDJSON(bytes.NewReader(rec.Body.Bytes()), func(ev protocol.Event) error {
+		events = append(events, ev)
+		return nil
+	}); err != nil {
+		t.Fatalf("ReadNDJSON: %v", err)
+	}
+
+	var downOffline, doneOK bool
+	for _, ev := range events {
+		if ev.Node == "down" && ev.Status == "offline" {
+			downOffline = true
+		}
+		if ev.Node == "down" && ev.Status == "failed" {
+			t.Fatalf("unreachable node reported failed: %+v", ev)
+		}
+		if ev.Phase == protocol.PhaseDone && ev.Status == "ok" {
+			doneOK = true
+		}
+	}
+	if !downOffline || !doneOK {
+		t.Fatalf("expected down=offline and done=ok; events=%+v", events)
+	}
+	if !livePlat.finalizeHit {
+		t.Fatalf("live node should still deploy when another node is offline")
+	}
+}
+
+func TestDirectDeployWithoutCoordinator(t *testing.T) {
+	repoPath, sha := initTestGitRepo(t)
+
+	sameTS, samePlat := newTestAgent(t, "nixos", storeNew, nil, &fakeNix{evalOut: storeNew})
+	changedNix := &fakeNix{evalOut: storeNew}
+	changedTS, changedPlat := newTestAgent(t, "nixos", storeOld, []string{"attic", "push", "cache"}, changedNix)
+
+	cfg := &config.CoordinatorConfig{
+		RepoURL:               repoPath,
+		StateDir:              t.TempDir(),
+		AgentToken:            "agent-secret",
+		PushCacheOnLocalBuild: true,
+		Auth:                  config.AuthConfig{Mode: "none"},
+		Nodes: map[string]config.NodeConfig{
+			"same":    {Address: sameTS.URL, System: "x86_64-linux", Platform: "nixos"},
+			"changed": {Address: changedTS.URL, System: "x86_64-linux", Platform: "nixos"},
+		},
+	}
+	// nix.NoEval panics on anything but evaluation, so the caller never builds.
+	srv, err := NewServer(cfg, ServerOptions{
+		Repo:         PassthroughRepo{},
+		NixRunner:    nix.NoEval{},
+		History:      NewHistoryStore("", 0),
+		PollInterval: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	var events []protocol.Event
+	var mu sync.Mutex
+	srv.Deploy(t.Context(), protocol.DeployRequest{Rev: sha}, "test", func(ev protocol.Event) {
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+	})
+
+	var sameSkipped, changedConfirmed, doneOK bool
+	for _, ev := range events {
+		switch {
+		case ev.Node == "same" && ev.Status == "skipped" && ev.Phase == protocol.PhaseBuild:
+			sameSkipped = true
+		case ev.Node == "changed" && ev.Phase == protocol.PhaseConfirm && ev.Status == "ok":
+			changedConfirmed = true
+		case ev.Phase == protocol.PhaseDone && ev.Status == "ok":
+			doneOK = true
+		}
+	}
+	if !sameSkipped || !changedConfirmed || !doneOK {
+		t.Fatalf("want same=skipped, changed=confirmed, done=ok; events=%+v", events)
+	}
+	if samePlat.finalizeHit {
+		t.Fatalf("unchanged node must not be activated")
+	}
+	if !changedPlat.finalizeHit {
+		t.Fatalf("changed node should be activated and finalized")
+	}
+
+	// Without --rev there is nothing to hand the agents.
+	var noRev []protocol.Event
+	srv.Deploy(t.Context(), protocol.DeployRequest{}, "test", func(ev protocol.Event) { noRev = append(noRev, ev) })
+	if last := noRev[len(noRev)-1]; last.Phase != protocol.PhaseDone || last.Status != "failed" {
+		t.Fatalf("direct deploy without rev should fail; got %+v", last)
+	}
+}
+
+func TestDirectDeployOffloadsLightNodes(t *testing.T) {
+	repoPath, sha := initTestGitRepo(t)
+
+	builderNix := &fakeNix{evalOut: storeNew}
+	builderTS, builderPlat := newTestAgent(t, "nixos", storeNew, []string{"attic", "push", "cache"}, builderNix)
+	lightTS, lightPlat := newTestAgent(t, "nixos", storeOld, nil, &fakeNix{evalOut: storeNew})
+
+	srv, err := NewServer(&config.CoordinatorConfig{
+		RepoURL:    repoPath,
+		StateDir:   t.TempDir(),
+		AgentToken: "agent-secret",
+		Auth:       config.AuthConfig{Mode: "none"},
+		Nodes: map[string]config.NodeConfig{
+			"builder": {Address: builderTS.URL, System: "x86_64-linux", Platform: "nixos", Role: "builder", ExtraSystems: []string{"aarch64-linux"}},
+			"vps":     {Address: lightTS.URL, System: "aarch64-linux", Platform: "nixos", Role: "light", BuilderFallback: "builder"},
+		},
+	}, ServerOptions{Repo: PassthroughRepo{}, NixRunner: nix.NoEval{}, History: NewHistoryStore("", 0), PollInterval: 20 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	var events []protocol.Event
+	var mu sync.Mutex
+	srv.Deploy(t.Context(), protocol.DeployRequest{Rev: sha, Nodes: []string{"vps"}}, "test", func(ev protocol.Event) {
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+	})
+	if last := events[len(events)-1]; last.Phase != protocol.PhaseDone || last.Status != "ok" {
+		t.Fatalf("want done=ok; events=%+v", events)
+	}
+	if !builderNix.pushCalled || !lightPlat.finalizeHit || builderPlat.finalizeHit {
+		t.Fatalf("want build+push on builder and activation on vps only; push=%v vps=%v builder=%v",
+			builderNix.pushCalled, lightPlat.finalizeHit, builderPlat.finalizeHit)
+	}
+}
+
 func TestActiveNodeRunFailFastAndReplace(t *testing.T) {
 	srv, err := NewServer(&config.CoordinatorConfig{
 		StateDir: t.TempDir(),
