@@ -867,8 +867,8 @@ func formatActivity(a protocol.ActiveBuild, elapsed time.Duration) string {
 				b.WriteString(" " + styleBold.Render("("+a.Phase+")"))
 			}
 			b.WriteString(clock)
-			if a.EstimateMS > 0 && clock != "" {
-				b.WriteString(" (∅ " + formatClock(time.Duration(a.EstimateMS)*time.Millisecond) + ")")
+			if est := time.Duration(a.EstimateMS) * time.Millisecond; est >= time.Second && clock != "" {
+				b.WriteString(" (∅ " + formatClock(est) + ")")
 			}
 		case "failed":
 			b.WriteString(styleErr.Render(glyphWarn + " " + a.Name))
@@ -1304,9 +1304,6 @@ var (
 	dixMagenta = lipgloss.NewStyle().Foreground(lipgloss.Color("5"))
 )
 
-// dixNameCap bounds the padded name column; longer names get a single space.
-const dixNameCap = 24
-
 // dixSizeNoise mirrors dix: per-package size deltas at or below 8 KiB are not shown.
 const dixSizeNoise = 8 * 1024
 
@@ -1325,15 +1322,6 @@ func formatDiffLines(d *protocol.ClosureDiff, width int, indent string) []string
 		return nil
 	}
 
-	nameW := 0
-	for _, group := range [][]protocol.PackageChange{d.Updated, d.Added, d.Removed} {
-		for _, pc := range group {
-			nameW = max(nameW, len(pc.Name))
-		}
-	}
-	// Cap the column so one long derivation name doesn't push every version off to the right.
-	nameW = min(nameW, dixNameCap) + 1
-
 	var lines []string
 	contIndent := indent + "     "
 	groups := []struct {
@@ -1346,7 +1334,7 @@ func formatDiffLines(d *protocol.ClosureDiff, width int, indent string) []string
 		}
 		lines = append(lines, indent+styleBold.Render(g.title)+" "+styleDim.Render(fmt.Sprintf("(%d)", len(g.items))))
 		for _, pc := range g.items {
-			lines = append(lines, wrapLines(indent+formatDixRow(pc, nameW), width, contIndent)...)
+			lines = append(lines, wrapLines(indent+formatDixRow(pc), width, contIndent)...)
 		}
 	}
 
@@ -1401,12 +1389,12 @@ func dixSelection(sel string) string {
 	}
 }
 
-func formatDixRow(pc protocol.PackageChange, nameW int) string {
+func formatDixRow(pc protocol.PackageChange) string {
 	name := pc.Name
 	if pc.Selection == "unselected" || pc.Selection == "newly_unselected" {
 		name = styleDim.Render(name)
 	}
-	row := "[" + dixStatus(pc) + dixSelection(pc.Selection) + "] " + name + strings.Repeat(" ", max(1, nameW-len(pc.Name)))
+	row := "[" + dixStatus(pc) + dixSelection(pc.Selection) + "] " + name + " "
 
 	versions := pc.Versions
 	if versions == nil && (pc.OldVersion != "" || pc.NewVersion != "") {

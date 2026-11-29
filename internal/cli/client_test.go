@@ -188,9 +188,9 @@ func TestDixRows(t *testing.T) {
 	for _, want := range []string{
 		"CHANGED (2)",
 		"[U.] linux-firmware 20260221 -> 20260309, +9.67 KiB",
-		"[C*] source         -2.00 MiB",
+		"[C*] source -2.00 MiB",
 		"ADDED (1)",
-		"[A*] foo            1.0.0 ×2",
+		"[A*] foo 1.0.0 ×2",
 		"PATHS: 7529 -> 7536 (+5054, -5047)",
 		"SIZE: 1.00 GiB -> 1.01 GiB (+12.0 MiB)",
 	} {
@@ -280,7 +280,7 @@ func TestPlainDeployUIForCI(t *testing.T) {
 	t.Log("\n" + string(md))
 }
 
-func TestGraphRowsUpsideDown(t *testing.T) {
+func TestGraphRowsRootsOnTop(t *testing.T) {
 	d := func(n string) string { return "/nix/store/" + strings.Repeat("0", 32) + "-" + n + ".drv" }
 	g := &protocol.BuildGraph{Nodes: []protocol.GraphNode{
 		{Drv: d("system"), Name: "system", Deps: []int{1, 3}},
@@ -289,18 +289,25 @@ func TestGraphRowsUpsideDown(t *testing.T) {
 		{Drv: d("units"), Name: "units"},
 	}}
 	np := &nodeProgress{graph: g, activeAt: time.Now(), active: []protocol.ActiveBuild{
-		{Kind: "build", Name: "stoker-1", Drv: d("stoker-1"), Phase: "buildPhase", ElapsedMS: 3000},
+		{Kind: "build", Name: "stoker-1", Drv: d("stoker-1"), Phase: "buildPhase", ElapsedMS: 3000, EstimateMS: 15000},
 	}}
 	np.noteDrvStates(np.active)
-	got := ansi.Strip(strings.Join(formatGraphRows(np, 10, np.activeAt), "\n"))
+
+	full := ansi.Strip(strings.Join(formatGraphRows(np, 10, np.activeAt), "\n"))
 	want := strings.Join([]string{
-		"┌─ ⏸ units",
-		"│  ┌─ ⏵ stoker-1 (buildPhase) ⏱ 3s",
-		"├─ ⏸ etc waiting for 1 ⏵ 1 ⏸",
-		"⏸ system waiting for 1 ⏵ 2 ⏸",
+		"⏸ system",
+		"├─ ⏸ etc",
+		"│  └─ ⏵ stoker-1 (buildPhase) ⏱ 3s (∅ 15s)",
+		"└─ ⏸ units",
 	}, "\n")
-	if got != want {
-		t.Fatalf("graph rows:\n%s\nwant:\n%s", got, want)
+	if full != want {
+		t.Fatalf("graph rows:\n%s\nwant:\n%s", full, want)
+	}
+
+	// With two rows, the path collapses and the running build counts what it blocks.
+	tight := ansi.Strip(strings.Join(formatGraphRows(np, 2, np.activeAt), "\n"))
+	if tight != "⏸ system\n└─ ⏵ stoker-1 (buildPhase) ⏱ 3s (∅ 15s) (blocks 1)" {
+		t.Fatalf("tight graph rows:\n%s", tight)
 	}
 }
 
