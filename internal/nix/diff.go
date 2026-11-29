@@ -167,6 +167,11 @@ func ComputeClosureDiffWithSizes(fromInfo, toInfo []PathInfo) *protocol.ClosureD
 			pc.SizeDelta = cur.size - old.size
 			pc.Versions, pc.Omitted = matchVersions(old.versions, cur.versions)
 			absDelta := max(pc.SizeDelta, -pc.SizeDelta)
+			// Only the number of copies changed (e.g. a second system closure
+			// left the store): that is size, not a version change.
+			if !slices.ContainsFunc(pc.Versions, func(v protocol.VersionDiff) bool { return v.Old != v.New }) {
+				pc.Versions, pc.Omitted = nil, false
+			}
 			if len(pc.Versions) == 0 {
 				if absDelta >= sizeShow {
 					pc.Status = "changed"

@@ -1302,8 +1302,10 @@ var (
 	dixGreen   = lipgloss.NewStyle().Foreground(lipgloss.Color("2"))
 	dixCyan    = lipgloss.NewStyle().Foreground(lipgloss.Color("14"))
 	dixMagenta = lipgloss.NewStyle().Foreground(lipgloss.Color("5"))
-	dixBlueIt  = lipgloss.NewStyle().Foreground(lipgloss.Color("4")).Italic(true)
 )
+
+// dixNameCap bounds the padded name column; longer names get a single space.
+const dixNameCap = 24
 
 // dixSizeNoise mirrors dix: per-package size deltas at or below 8 KiB are not shown.
 const dixSizeNoise = 8 * 1024
@@ -1329,7 +1331,8 @@ func formatDiffLines(d *protocol.ClosureDiff, width int, indent string) []string
 			nameW = max(nameW, len(pc.Name))
 		}
 	}
-	nameW++
+	// Cap the column so one long derivation name doesn't push every version off to the right.
+	nameW = min(nameW, dixNameCap) + 1
 
 	var lines []string
 	contIndent := indent + "     "
@@ -1340,9 +1343,6 @@ func formatDiffLines(d *protocol.ClosureDiff, width int, indent string) []string
 	for _, g := range groups {
 		if len(g.items) == 0 {
 			continue
-		}
-		if len(lines) > 0 {
-			lines = append(lines, "")
 		}
 		lines = append(lines, indent+styleBold.Render(g.title)+" "+styleDim.Render(fmt.Sprintf("(%d)", len(g.items))))
 		for _, pc := range g.items {
@@ -1402,17 +1402,18 @@ func dixSelection(sel string) string {
 }
 
 func formatDixRow(pc protocol.PackageChange, nameW int) string {
-	name := fmt.Sprintf("%-*s", nameW, pc.Name)
+	name := pc.Name
 	if pc.Selection == "unselected" || pc.Selection == "newly_unselected" {
 		name = styleDim.Render(name)
 	}
-	row := "[" + dixStatus(pc) + dixSelection(pc.Selection) + "] " + name
+	row := "[" + dixStatus(pc) + dixSelection(pc.Selection) + "] " + name + strings.Repeat(" ", max(1, nameW-len(pc.Name)))
 
 	versions := pc.Versions
 	if versions == nil && (pc.OldVersion != "" || pc.NewVersion != "") {
 		versions = []protocol.VersionDiff{{Old: pc.OldVersion, New: pc.NewVersion, OldCount: boolCount(pc.OldVersion != ""), NewCount: boolCount(pc.NewVersion != "")}}
 	}
-	oldStr, newStr := formatDixVersions(versions, pc.Omitted)
+	// Added/removed rows already say which side the versions are on; changed rows mark one-sided ones.
+	oldStr, newStr := formatDixVersions(versions, pc.Status != "added" && pc.Status != "removed")
 
 	size := ""
 	if pc.SizeDelta > dixSizeNoise {
@@ -1431,8 +1432,10 @@ func formatDixRow(pc protocol.PackageChange, nameW int) string {
 		return row + ver + ", " + size
 	case ver != "":
 		return row + ver
-	default:
+	case size != "":
 		return row + size
+	default:
+		return strings.TrimRight(row, " ")
 	}
 }
 
@@ -1443,14 +1446,25 @@ func boolCount(b bool) int {
 	return 0
 }
 
-func formatDixVersions(diffs []protocol.VersionDiff, omitted bool) (string, string) {
+func formatDixVersions(diffs []protocol.VersionDiff, markOneSided bool) (string, string) {
+	oneSided := func(v string, n int, sign string, st lipgloss.Style) string {
+		s := dixVersion(v, st) + dixAmount(n, st)
+		if markOneSided && v != "" {
+			s = st.Render(sign) + s
+		}
+		return strings.TrimSpace(s)
+	}
 	var olds, news []string
 	for _, d := range diffs {
 		switch {
 		case d.OldCount == 0:
-			news = append(news, dixVersion(d.New, dixGreen)+dixAmount(d.NewCount, dixGreen))
+			if s := oneSided(d.New, d.NewCount, "+", dixGreen); s != "" {
+				news = append(news, s)
+			}
 		case d.NewCount == 0:
-			olds = append(olds, dixVersion(d.Old, dixRed)+dixAmount(d.OldCount, dixRed))
+			if s := oneSided(d.Old, d.OldCount, "-", dixRed); s != "" {
+				olds = append(olds, s)
+			}
 		case d.Old == d.New:
 			olds = append(olds, dixVersion(d.Old, dixYellow)+dixAmount(d.OldCount, dixRed))
 			news = append(news, dixVersion(d.New, dixYellow)+dixAmount(d.NewCount, dixGreen))
@@ -1464,18 +1478,10 @@ func formatDixVersions(diffs []protocol.VersionDiff, omitted bool) (string, stri
 			news = append(news, n+na)
 		}
 	}
-	if omitted {
-		u := dixBlueIt.Render("<unchanged>")
-		olds = append(olds, u)
-		news = append(news, u)
-	}
 	return strings.Join(olds, ", "), strings.Join(news, ", ")
 }
 
 func dixVersion(v string, st lipgloss.Style) string {
-	if v == "" {
-		return st.Render("<none>")
-	}
 	var b strings.Builder
 	for _, p := range nix.VersionPieces(v) {
 		if p.Sep {
@@ -1564,11 +1570,11 @@ func charDiff(o, n string) (string, string) {
 	return head + dixRed.Render(o[i:]), head + dixGreen.Render(n[i:])
 }
 
+// formatClosureMetrics renders dix's PATHS and SIZE totals, one per line.
 func formatClosureMetrics(d *protocol.ClosureDiff, indent string) []string {
-	var lines []string
+	var parts []string
 	if d.FromPaths > 0 || d.ToPaths > 0 {
-		lines = append(lines, fmt.Sprintf("%s%s: %s -> %s (%s, %s)",
-			indent,
+		parts = append(parts, fmt.Sprintf("%s: %s -> %s (%s, %s)",
 			styleBold.Render("PATHS"),
 			dixRed.Render(fmt.Sprint(d.FromPaths)),
 			dixGreen.Render(fmt.Sprint(d.ToPaths)),
@@ -1578,24 +1584,24 @@ func formatClosureMetrics(d *protocol.ClosureDiff, indent string) []string {
 	}
 	if d.FromBytes > 0 || d.ToBytes > 0 {
 		delta := d.ToBytes - d.FromBytes
-		var deltaStr string
+		deltaStr := formatBytes(0)
 		switch {
 		case delta > 0:
 			deltaStr = "+" + dixGreen.Render(formatBytes(delta))
 		case delta < 0:
 			deltaStr = dixRed.Render(formatSignedBytes(delta))
-		default:
-			deltaStr = formatBytes(0)
 		}
-		lines = append(lines, fmt.Sprintf("%s%s: %s -> %s (%s)",
-			indent,
+		parts = append(parts, fmt.Sprintf("%s: %s -> %s (%s)",
 			styleBold.Render("SIZE"),
 			dixRed.Render(formatBytes(d.FromBytes)),
 			dixGreen.Render(formatBytes(d.ToBytes)),
 			deltaStr,
 		))
 	}
-	return lines
+	for i := range parts {
+		parts[i] = indent + parts[i]
+	}
+	return parts
 }
 
 func formatBytes(b int64) string {

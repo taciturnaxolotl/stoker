@@ -81,16 +81,6 @@ func formatGraphRows(np *nodeProgress, maxRows int, now time.Time) []string {
 			count++
 		}
 	}
-	var withAncestors func(i int)
-	withAncestors = func(i int) {
-		if visible[i] {
-			return
-		}
-		show(i)
-		for _, p := range parents[i] {
-			withAncestors(p)
-		}
-	}
 	var roots []int
 	for i := range n {
 		if len(parents[i]) == 0 {
@@ -99,7 +89,7 @@ func formatGraphRows(np *nodeProgress, maxRows int, now time.Time) []string {
 	}
 	for i := range n {
 		if state[i] == drvRunning || state[i] == drvFailed {
-			withAncestors(i)
+			show(i)
 		}
 	}
 	for _, r := range roots {
@@ -185,25 +175,20 @@ func formatGraphRows(np *nodeProgress, maxRows int, now time.Time) []string {
 		return s
 	}
 
-	// Give every visible node a single parent, the shallowest one (breadth
-	// first from the roots), so shared dependencies appear once.
+	// Hang each shown node off its nearest shown ancestor, so the planned
+	// chain between a running build and the system closure collapses into
+	// that ancestor's "waiting for" count instead of eating rows.
 	slices.SortFunc(roots, func(a, b int) int { return cmp.Compare(g.Nodes[a].Name, g.Nodes[b].Name) })
 	kids := make([][]int, n)
-	claimed := make([]bool, n)
-	queue := slices.Clone(roots)
-	for _, r := range roots {
-		claimed[r] = true
-	}
-	for len(queue) > 0 {
-		i := queue[0]
-		queue = queue[1:]
-		for _, d := range g.Nodes[i].Deps {
-			if visible[d] && !claimed[d] {
-				claimed[d] = true
-				kids[i] = append(kids[i], d)
-				queue = append(queue, d)
-			}
+	for i := range n {
+		if !visible[i] || len(parents[i]) == 0 {
+			continue
 		}
+		if p := nearestShown(i, parents, visible); p >= 0 {
+			kids[p] = append(kids[p], i)
+		}
+	}
+	for i := range kids {
 		slices.SortFunc(kids[i], func(a, b int) int {
 			return cmp.Or(cmp.Compare(state[a], state[b]), cmp.Compare(g.Nodes[a].Name, g.Nodes[b].Name))
 		})
@@ -242,4 +227,24 @@ func formatGraphRows(np *nodeProgress, maxRows int, now time.Time) []string {
 		out[i] = frameStyle.Render(r.prefix+conn) + r.label
 	}
 	return out
+}
+
+// nearestShown walks up from i breadth-first and returns the closest visible
+// ancestor, or -1 if none is shown.
+func nearestShown(i int, parents [][]int, visible []bool) int {
+	seen := map[int]bool{i: true}
+	queue := slices.Clone(parents[i])
+	for len(queue) > 0 {
+		p := queue[0]
+		queue = queue[1:]
+		if seen[p] {
+			continue
+		}
+		seen[p] = true
+		if visible[p] {
+			return p
+		}
+		queue = append(queue, parents[p]...)
+	}
+	return -1
 }

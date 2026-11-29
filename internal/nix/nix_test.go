@@ -227,8 +227,9 @@ func TestClosureDiffDixDetail(t *testing.T) {
 	if o := byName["openssl"]; o.Status != "changed" || len(o.Versions) != 0 || o.SizeDelta != 2<<20 {
 		t.Fatalf("openssl size-only change: %+v", o)
 	}
-	if g := byName["glibc"]; g.Selection != "newly_selected" || len(g.Versions) != 1 || g.Versions[0].OldCount != 1 || g.Versions[0].NewCount != 2 {
-		t.Fatalf("glibc amount change: %+v", g)
+	// A second copy of the same version is a count change, not a package change.
+	if g, ok := byName["glibc"]; ok {
+		t.Fatalf("glibc count-only change should be hidden: %+v", g)
 	}
 }
 

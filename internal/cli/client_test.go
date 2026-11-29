@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -300,5 +301,28 @@ func TestGraphRowsUpsideDown(t *testing.T) {
 	}, "\n")
 	if got != want {
 		t.Fatalf("graph rows:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestGraphRowsKeepDeepRunningBuild(t *testing.T) {
+	d := func(n string) string { return "/nix/store/" + strings.Repeat("0", 32) + "-" + n + ".drv" }
+	// A long planned chain from the system down to one running leaf.
+	g := &protocol.BuildGraph{}
+	for i := range 10 {
+		node := protocol.GraphNode{Drv: d(fmt.Sprintf("step-%d", i)), Name: fmt.Sprintf("step-%d", i)}
+		if i < 9 {
+			node.Deps = []int{i + 1}
+		}
+		g.Nodes = append(g.Nodes, node)
+	}
+	np := &nodeProgress{graph: g, activeAt: time.Now(), active: []protocol.ActiveBuild{
+		{Kind: "build", Name: "step-9", Drv: d("step-9"), Phase: "buildPhase"},
+	}}
+	got := ansi.Strip(strings.Join(formatGraphRows(np, 3, np.activeAt), "\n"))
+	if !strings.Contains(got, "⏵ step-9") {
+		t.Fatalf("running build must stay visible:\n%s", got)
+	}
+	if strings.Contains(got, "more") || strings.Count(got, "\n") > 2 {
+		t.Fatalf("planned chain should collapse, not truncate:\n%s", got)
 	}
 }
