@@ -24,8 +24,12 @@
             src = self;
 
             vendorHash = "sha256-7ysE7Ckp1aCIBYCWj1n2ThUHCHc5zTUHlPr/mirik1w=";
+            # Keep the go-modules FOD name independent of shortRev so commits that
+            # do not touch go.mod/go.sum reuse the cached vendor store path.
+            overrideModAttrs = _: { name = "stoker-go-modules"; };
 
             subPackages = [ "cmd/stoker" ];
+            doCheck = false;
 
             env.CGO_ENABLED = if pkgs.stdenv.hostPlatform.isLinux then 0 else 1;
 
@@ -47,6 +51,15 @@
           inherit stoker;
           default = stoker;
         });
+
+      checks = forAllSystems (pkgs: {
+        tests = self.packages.${pkgs.stdenv.hostPlatform.system}.stoker.overrideAttrs (old: {
+          pname = "stoker-tests";
+          subPackages = [ "./..." ];
+          doCheck = true;
+          nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [ pkgs.git ];
+        });
+      });
 
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
