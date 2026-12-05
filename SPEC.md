@@ -88,6 +88,9 @@ Why `LocalClient.WhoIs` over embedded `tsnet`?
 ### Security Boundary
 - Agents never accept arbitrary shell commands. `/activate` only accepts a validated `/nix/store/<hash>-<name>` path that exists in the local store (or can be substituted from configured trusted substituters / signed cache).
 - The coordinator only deploys commits from its configured git repository and allowed branches (default: `main`, or explicit SHA reachable from the configured remote).
+- `stoker diff` has its own branch list (`diff_branches`, defaulting to `allowed_branches`), since evaluating a branch activates nothing.
+- A diffed revision may only name nodes and what to evaluate for them (system, platform, flake attr). Which agent each is compared against, and with what credentials, comes from the trusted fleet: `nodes_file` on the default branch (or an absolute `nodes_file`) plus configured nodes. A node the fleet lacks is evaluated and reported as `new`, with no agent contacted.
+- With `allow_uncommitted_diff`, a caller with write access can upload a checkout (`stoker diff --uncommitted`, git or jj) for one diff. It is imported into a throwaway repository beside the mirror and deleted when the request ends, so no deploy can resolve it.
 
 ---
 
@@ -99,6 +102,8 @@ Why `LocalClient.WhoIs` over embedded `tsnet`?
 listen_port = 7420
 repo_url = "https://github.com/taciturnaxolotl/dots.git"
 default_branch = "main"
+diff_branches = ["*"]          # optional; defaults to allowed_branches
+allow_uncommitted_diff = true  # optional; enables `stoker diff --uncommitted`
 workdir = "/var/lib/stoker/repo"
 state_dir = "/var/lib/stoker"
 cache_push_cmd = ["attic", "push", "dots"] # optional, best-effort after build
@@ -256,14 +261,16 @@ In `deploy-rs`, darwin rollback fails when trying to invoke nix-darwin's generat
 
 ## 8. HTTP/RPC Wire Protocol
 
-Plain JSON over HTTP/1.1 (Tailscale WireGuard already provides encryption and mutual authentication; no TLS cert management needed inside the tailnet). Streaming endpoints use **NDJSON** (`application/x-ndjson`) so both CLI and GitHub Actions can render live logs cleanly.
+JSON over HTTP/1.1, except for the git pack uploaded to `/diff/worktree` (Tailscale WireGuard already provides encryption and mutual authentication; no TLS cert management needed inside the tailnet). Streaming endpoints use **NDJSON** (`application/x-ndjson`) so both CLI and GitHub Actions can render live logs cleanly.
 
 ### Coordinator Endpoints
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/health` | Liveness check (`200 OK`). |
 | `GET` | `/status` | Fleet-wide summary: per-node current rev, system path, last deploy time, health, active lock. |
-| `POST` | `/diff` | Body: `{"rev": "HEAD", "nodes": []}`. Evaluates and returns per-node `changed` bool + closure diff without deploying. |
+| `POST` | `/diff` | Body: `{"rev": "HEAD", "nodes": []}`. Evaluates and returns per-node `changed` bool + closure diff without deploying. `rev` must pass `diff_branches`. |
+| `GET` | `/diff/worktree/basis` | Write access, `allow_uncommitted_diff` only. `{"commits": [...]}`: the 256 most recent origin commits as last fetched, for the client to leave out of its upload. Never fetches. |
+| `POST` | `/diff/worktree?rev=<sha>&node=…` | Write access, `allow_uncommitted_diff` only. Binary body: a git pack (`application/x-git-packed-objects`) whose tip is commit `sha`. Fetches origin first, so the trusted fleet is current, then returns the `/diff` response and discards the upload. Limits: 512 MiB, 10 minutes to upload, 20 to import and evaluate, two in flight (`503` past that). |
 | `POST` | `/deploy` | Body: `{"rev": "sha-or-ref", "nodes": [], "dry_run": false, "force": false}`. Streams NDJSON events until all targeted nodes finish. |
 | `POST` | `/rollback` | Body: `{"nodes": ["beef"]}`. Manually rolls back specified nodes to their previous generation. |
 

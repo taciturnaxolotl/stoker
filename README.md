@@ -65,6 +65,8 @@ export STOKER_COORDINATOR=coordinator:7420
 
 stoker status
 stoker diff
+stoker diff --rev some-branch   # needs diff_branches to allow it
+stoker diff --uncommitted       # this git or jj checkout; needs allow_uncommitted_diff and write access
 stoker deploy
 stoker deploy --node edge-vps --rev main
 stoker rollback edge-vps

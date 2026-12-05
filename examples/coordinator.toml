@@ -8,6 +8,8 @@ listen_port = 7420
 repo_url = "https://github.com/your-org/your-nix-config.git"
 default_branch = "main"
 # allowed_branches = ["main", "staging"] # defaults to [default_branch]; use ["*"] to allow any branch
+# diff_branches = ["*"]                  # what `stoker diff` may evaluate; defaults to allowed_branches
+# allow_uncommitted_diff = true          # let `stoker diff --uncommitted` upload a checkout (write access)
 
 workdir = "/var/lib/stoker/repo"
 state_dir = "/var/lib/stoker"
