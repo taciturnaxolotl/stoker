@@ -32,46 +32,73 @@ func DecodeJSON(r *http.Request, dst any, allowEmpty bool) error {
 
 // DoHTTP sends a JSON HTTP request with optional bearer auth and checks for 2xx.
 func DoHTTP(ctx context.Context, client *http.Client, label, method, fullURL, token string, reqBody any) (*http.Response, error) {
-	var bodyReader io.Reader
-	if reqBody != nil {
-		b, err := json.Marshal(reqBody)
-		if err != nil {
-			return nil, err
-		}
-		bodyReader = bytes.NewReader(b)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
+	req, err := newJSONRequest(ctx, method, fullURL, reqBody)
 	if err != nil {
 		return nil, err
 	}
-	if reqBody != nil {
-		req.Header.Set("Content-Type", "application/json")
+	return Send(client, label, token, req)
+}
+
+// DoHTTPJSON sends a JSON HTTP request and decodes the JSON response into out.
+func DoHTTPJSON[T any](ctx context.Context, client *http.Client, label, method, fullURL, token string, reqBody any) (*T, error) {
+	req, err := newJSONRequest(ctx, method, fullURL, reqBody)
+	if err != nil {
+		return nil, err
 	}
+	return SendJSON[T](client, label, token, req)
+}
+
+func newJSONRequest(ctx context.Context, method, fullURL string, reqBody any) (*http.Request, error) {
+	if reqBody == nil {
+		return http.NewRequestWithContext(ctx, method, fullURL, nil)
+	}
+	b, err := json.Marshal(reqBody)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, method, fullURL, bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	return req, nil
+}
+
+// Send adds optional bearer auth to req, sends it, and checks for 2xx.
+func Send(client *http.Client, label, token string, req *http.Request) (*http.Response, error) {
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%s %s %s: %w", label, method, fullURL, err)
+		return nil, fmt.Errorf("%s %s %s: %w", label, req.Method, req.URL, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
-		return nil, fmt.Errorf("%s %s %s: status %d: %s", label, method, fullURL, resp.StatusCode, string(bytes.TrimSpace(msg)))
+		return nil, &StatusError{Code: resp.StatusCode, msg: fmt.Sprintf("%s %s %s: status %d: %s", label, req.Method, req.URL, resp.StatusCode, bytes.TrimSpace(msg))}
 	}
 	return resp, nil
 }
 
-// DoHTTPJSON sends a JSON HTTP request and decodes the JSON response into out.
-func DoHTTPJSON[T any](ctx context.Context, client *http.Client, label, method, fullURL, token string, reqBody any) (*T, error) {
-	resp, err := DoHTTP(ctx, client, label, method, fullURL, token, reqBody)
+// StatusError is a peer's non-2xx answer.
+type StatusError struct {
+	Code int
+	msg  string
+}
+
+func (e *StatusError) Error() string { return e.msg }
+
+// SendJSON is Send followed by decoding the JSON response into a T.
+func SendJSON[T any](client *http.Client, label, token string, req *http.Request) (*T, error) {
+	resp, err := Send(client, label, token, req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	var out T
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, fmt.Errorf("decode response from %s %s: %w", label, fullURL, err)
+		return nil, fmt.Errorf("decode response from %s %s: %w", label, req.URL, err)
 	}
 	return &out, nil
 }

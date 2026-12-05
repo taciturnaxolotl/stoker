@@ -7,16 +7,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"tangled.org/dunkirk.sh/stoker/internal/agent"
 	"tangled.org/dunkirk.sh/stoker/internal/config"
+	"tangled.org/dunkirk.sh/stoker/internal/gittest"
 	"tangled.org/dunkirk.sh/stoker/internal/nix"
 	"tangled.org/dunkirk.sh/stoker/internal/protocol"
 )
@@ -136,29 +133,8 @@ func newTestAgent(t *testing.T, platformName, initialStore string, cacheCmd []st
 
 func initTestGitRepo(t *testing.T) (repoPath string, sha string) {
 	t.Helper()
-	dir := t.TempDir()
-	run := func(args ...string) string {
-		cmd := exec.Command("git", args...)
-		cmd.Dir = dir
-		cmd.Env = append(os.Environ(),
-			"GIT_AUTHOR_NAME=test",
-			"GIT_AUTHOR_EMAIL=test@example.com",
-			"GIT_COMMITTER_NAME=test",
-			"GIT_COMMITTER_EMAIL=test@example.com",
-		)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v: %v: %s", args, err, string(out))
-		}
-		return strings.TrimSpace(string(out))
-	}
-	run("init", "-b", "main")
-	if err := os.WriteFile(filepath.Join(dir, "flake.nix"), []byte("{}"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	run("add", "flake.nix")
-	run("commit", "-m", "init")
-	return dir, run("rev-parse", "HEAD")
+	dir := gittest.Init(t, map[string]string{"flake.nix": "{}"})
+	return dir, gittest.Run(t, dir, "rev-parse", "HEAD")
 }
 
 func TestEndToEndDeploySkipAndOffload(t *testing.T) {

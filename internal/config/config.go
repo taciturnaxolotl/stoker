@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -119,6 +120,29 @@ func (n *NodeConfig) Normalize(name string) error {
 	default:
 		return fmt.Errorf("node %q: unsupported scheme %q (expected http or https)", name, n.Scheme)
 	}
+	if err := n.normalizeTarget(name); err != nil {
+		return err
+	}
+	if n.Role == "" {
+		n.Role = "builder"
+	}
+	switch n.Role {
+	case "builder", "light":
+	default:
+		return fmt.Errorf("node %q: unsupported role %q (expected builder or light)", name, n.Role)
+	}
+	if n.LightDrvBudget != nil && *n.LightDrvBudget < 0 {
+		return fmt.Errorf("node %q: light_drv_budget must be >= 0", name)
+	}
+	var err error
+	if n.AgentToken, err = ResolveToken("node "+name+" agent_token_file", n.AgentToken, n.AgentTokenFile); err != nil {
+		return err
+	}
+	return nil
+}
+
+// normalizeTarget fills in and checks what a node evaluates.
+func (n *NodeConfig) normalizeTarget(name string) error {
 	if n.Platform == "" {
 		if strings.HasSuffix(n.System, "-darwin") {
 			n.Platform = "darwin"
@@ -137,21 +161,6 @@ func (n *NodeConfig) Normalize(name string) error {
 		} else {
 			n.FlakeAttr = "nixosConfigurations." + name
 		}
-	}
-	if n.Role == "" {
-		n.Role = "builder"
-	}
-	switch n.Role {
-	case "builder", "light":
-	default:
-		return fmt.Errorf("node %q: unsupported role %q (expected builder or light)", name, n.Role)
-	}
-	if n.LightDrvBudget != nil && *n.LightDrvBudget < 0 {
-		return fmt.Errorf("node %q: light_drv_budget must be >= 0", name)
-	}
-	var err error
-	if n.AgentToken, err = ResolveToken("node "+name+" agent_token_file", n.AgentToken, n.AgentTokenFile); err != nil {
-		return err
 	}
 	return nil
 }
@@ -189,6 +198,8 @@ type CoordinatorConfig struct {
 	RepoURL               string                `toml:"repo_url"`
 	DefaultBranch         string                `toml:"default_branch"`
 	AllowedBranches       []string              `toml:"allowed_branches"`
+	DiffBranches          []string              `toml:"diff_branches"`
+	AllowUncommittedDiff  bool                  `toml:"allow_uncommitted_diff"`
 	Workdir               string                `toml:"workdir"`
 	StateDir              string                `toml:"state_dir"`
 	PushCacheOnLocalBuild bool                  `toml:"push_cache_on_local_build"`
@@ -245,6 +256,9 @@ func (c *CoordinatorConfig) Normalize() error {
 	if c.NodesFile != "" && !filepath.IsAbs(c.NodesFile) && c.RepoURL == "" {
 		return fmt.Errorf("repo-relative nodes_file %q requires repo_url", c.NodesFile)
 	}
+	if c.AllowUncommittedDiff && c.RepoURL == "" {
+		return errors.New("allow_uncommitted_diff requires repo_url")
+	}
 	if err := c.Auth.Normalize(); err != nil {
 		return err
 	}
@@ -274,6 +288,38 @@ func LoadNodesFile(path string) (map[string]NodeConfig, error) {
 
 // ParseNodesBytes parses JSON or TOML node definitions without double-parsing.
 func ParseNodesBytes(data []byte, ext, label string) (map[string]NodeConfig, error) {
+	nodes, err := decodeNodes(data, ext, label)
+	if err != nil {
+		return nil, err
+	}
+	for name, node := range nodes {
+		if err := node.Normalize(name); err != nil {
+			return nil, err
+		}
+		nodes[name] = node
+	}
+	return nodes, nil
+}
+
+// ParseNodeTargets reads only what each node evaluates (system, platform,
+// flake attr) from definitions that are not trusted to say how to reach it.
+func ParseNodeTargets(data []byte, ext, label string) (map[string]NodeConfig, error) {
+	nodes, err := decodeNodes(data, ext, label)
+	if err != nil {
+		return nil, err
+	}
+	targets := make(map[string]NodeConfig, len(nodes))
+	for name, node := range nodes {
+		t := NodeConfig{Name: name, System: node.System, Platform: node.Platform, FlakeAttr: node.FlakeAttr}
+		if err := t.normalizeTarget(name); err != nil {
+			return nil, err
+		}
+		targets[name] = t
+	}
+	return targets, nil
+}
+
+func decodeNodes(data []byte, ext, label string) (map[string]NodeConfig, error) {
 	nodes := make(map[string]NodeConfig)
 	if strings.EqualFold(ext, ".toml") {
 		var raw map[string]toml.Primitive
@@ -324,12 +370,6 @@ func ParseNodesBytes(data []byte, ext, label string) (map[string]NodeConfig, err
 		}
 	}
 
-	for name, node := range nodes {
-		if err := node.Normalize(name); err != nil {
-			return nil, err
-		}
-		nodes[name] = node
-	}
 	return nodes, nil
 }
 

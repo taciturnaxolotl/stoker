@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"tangled.org/dunkirk.sh/stoker/internal/config"
+	"tangled.org/dunkirk.sh/stoker/internal/gitrepo"
 	"tangled.org/dunkirk.sh/stoker/internal/protocol"
 )
 
@@ -90,7 +91,21 @@ func (s *Server) activeDeployFor(node string) *protocol.ActiveDeploy {
 	return &cp
 }
 
-func (s *Server) loadNodes(ctx context.Context, sha string) (map[string]config.NodeConfig, error) {
+// fleetNodes is the trusted fleet: nodes_file on the default branch plus configured nodes.
+func (s *Server) fleetNodes(ctx context.Context) (map[string]config.NodeConfig, error) {
+	var rev gitrepo.Rev
+	if s.cfg.NodesFile != "" && !filepath.IsAbs(s.cfg.NodesFile) {
+		var err error
+		if rev, err = s.repo.ResolveDefault(ctx); err != nil {
+			return nil, fmt.Errorf("load nodes_file %q: %w", s.cfg.NodesFile, err)
+		}
+	}
+	return s.loadNodes(ctx, rev)
+}
+
+// loadNodes reads nodes_file at rev, which must be trusted to name agents
+// and credentials, and merges configured nodes over it.
+func (s *Server) loadNodes(ctx context.Context, rev gitrepo.Rev) (map[string]config.NodeConfig, error) {
 	merged := make(map[string]config.NodeConfig, len(s.cfg.Nodes))
 	if s.cfg.NodesFile != "" {
 		var (
@@ -100,22 +115,16 @@ func (s *Server) loadNodes(ctx context.Context, sha string) (map[string]config.N
 		if filepath.IsAbs(s.cfg.NodesFile) {
 			fromFile, err = config.LoadNodesFile(s.cfg.NodesFile)
 		} else {
-			if sha == "" {
-				sha, err = s.repo.ResolveLocal(ctx, "")
-			}
-			if err == nil {
-				var data []byte
-				data, err = s.repo.ReadFileAt(ctx, sha, s.cfg.NodesFile)
-				if err == nil {
-					fromFile, err = config.ParseNodesBytes(data, filepath.Ext(s.cfg.NodesFile), s.cfg.NodesFile)
-				}
+			var data []byte
+			if data, err = rev.ReadFile(ctx, s.cfg.NodesFile); err == nil {
+				fromFile, err = config.ParseNodesBytes(data, filepath.Ext(s.cfg.NodesFile), s.cfg.NodesFile)
 			}
 		}
 		if err != nil {
 			return nil, fmt.Errorf("load nodes_file %q: %w", s.cfg.NodesFile, err)
 		}
 		for k, v := range fromFile {
-			if v.AgentToken == "" && s.cfg.AgentToken != "" {
+			if v.AgentToken == "" {
 				v.AgentToken = s.cfg.AgentToken
 			}
 			merged[k] = v
@@ -123,6 +132,24 @@ func (s *Server) loadNodes(ctx context.Context, sha string) (map[string]config.N
 	}
 	maps.Copy(merged, s.cfg.Nodes)
 	return merged, nil
+}
+
+// diffTargets is what rev asks to evaluate: only names, systems and flake
+// attrs. Agents to compare against come from the trusted fleet, by name.
+func (s *Server) diffTargets(ctx context.Context, rev gitrepo.Rev, fleet map[string]config.NodeConfig) (map[string]config.NodeConfig, error) {
+	if s.cfg.NodesFile == "" || filepath.IsAbs(s.cfg.NodesFile) {
+		return fleet, nil
+	}
+	data, err := rev.ReadFile(ctx, s.cfg.NodesFile)
+	if err != nil {
+		return nil, fmt.Errorf("load nodes_file %q at %.12s: %w", s.cfg.NodesFile, rev.SHA, err)
+	}
+	targets, err := config.ParseNodeTargets(data, filepath.Ext(s.cfg.NodesFile), s.cfg.NodesFile)
+	if err != nil {
+		return nil, err
+	}
+	maps.Copy(targets, s.cfg.Nodes)
+	return targets, nil
 }
 
 func forEachNode[T any](limit int, nodes []config.NodeConfig, fn func(config.NodeConfig) T) []T {

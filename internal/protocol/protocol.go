@@ -126,11 +126,18 @@ type DiffRequest struct {
 	Nodes []string `json:"nodes,omitempty"`
 }
 
+// WorktreeBasisResponse lists commits the coordinator already holds, which a
+// client leaves out of an uploaded working tree.
+type WorktreeBasisResponse struct {
+	Commits []string `json:"commits"`
+}
+
 type DiffNodeResult struct {
 	Node          string       `json:"node"`
 	System        string       `json:"system"`
 	Platform      string       `json:"platform"`
 	Changed       bool         `json:"changed"`
+	New           bool         `json:"new,omitempty"` // not in the trusted fleet, so nothing was compared
 	CurrentSystem string       `json:"current_system,omitempty"`
 	TargetPath    string       `json:"target_path,omitempty"`
 	DrvPath       string       `json:"drv_path,omitempty"`

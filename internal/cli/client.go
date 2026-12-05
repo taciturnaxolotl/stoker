@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -145,6 +146,29 @@ func (c *CoordinatorClient) Diff(ctx context.Context, req protocol.DiffRequest) 
 	ctx, cancel := withDefaultTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	return protocol.DoHTTPJSON[protocol.DiffResponse](ctx, c.http, "coordinator", http.MethodPost, c.baseURL+"/diff", c.token, req)
+}
+
+func (c *CoordinatorClient) WorktreeBasis(ctx context.Context) ([]string, error) {
+	ctx, cancel := withDefaultTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	resp, err := protocol.DoHTTPJSON[protocol.WorktreeBasisResponse](ctx, c.http, "coordinator", http.MethodGet, c.baseURL+"/diff/worktree/basis", c.token, nil)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Commits, nil
+}
+
+// DiffWorktree uploads a pack whose tip is rev and diffs it without keeping it.
+func (c *CoordinatorClient) DiffWorktree(ctx context.Context, rev string, nodes []string, pack []byte) (*protocol.DiffResponse, error) {
+	ctx, cancel := withDefaultTimeout(ctx, 15*time.Minute)
+	defer cancel()
+	q := url.Values{"rev": {rev}, "node": nodes}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/diff/worktree?"+q.Encode(), bytes.NewReader(pack))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-git-packed-objects")
+	return protocol.SendJSON[protocol.DiffResponse](c.http, "coordinator", c.token, req)
 }
 
 func (c *CoordinatorClient) Rollback(ctx context.Context, nodes []string) (*protocol.RollbackResponse, error) {

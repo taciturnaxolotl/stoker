@@ -203,26 +203,36 @@ func newDeployCmd() *cobra.Command {
 func newDiffCmd() *cobra.Command {
 	cf := &clientFlags{}
 	var (
-		nodes []string
-		rev   string
+		nodes       []string
+		rev         string
+		uncommitted bool
 	)
 	cmd := &cobra.Command{
 		Use:     "diff [node...]",
 		GroupID: "client",
 		Short:   "Evaluate a revision and show which hosts would change",
 		Example: `  stoker diff
-  stoker diff --rev HEAD --node web1`,
+  stoker diff --rev HEAD --node web1
+  stoker diff --uncommitted   # this checkout, before you commit or push`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			client, err := cf.client()
 			if err != nil {
 				return err
 			}
-			resp, err := withSpinner(cmd.ErrOrStderr(), !cf.asJSON, "evaluating flake diff…", func() (*protocol.DiffResponse, error) {
-				return client.Diff(cmd.Context(), protocol.DiffRequest{
-					Rev:   rev,
-					Nodes: slices.Concat(nodes, args),
-				})
-			})
+			targets := slices.Concat(nodes, args)
+			diff := func() (*protocol.DiffResponse, error) {
+				return client.Diff(cmd.Context(), protocol.DiffRequest{Rev: rev, Nodes: targets})
+			}
+			if uncommitted {
+				wt, err := snapshotHere(cmd.Context(), cmd.ErrOrStderr())
+				if err != nil {
+					return err
+				}
+				diff = func() (*protocol.DiffResponse, error) {
+					return diffWorktree(cmd.Context(), client, wt, targets)
+				}
+			}
+			resp, err := withSpinner(cmd.ErrOrStderr(), !cf.asJSON, "evaluating flake diff…", diff)
 			if err != nil {
 				return err
 			}
@@ -237,6 +247,8 @@ func newDiffCmd() *cobra.Command {
 	f := cmd.Flags()
 	f.StringSliceVar(&nodes, "node", nil, "target node(s), comma-separated or repeatable")
 	f.StringVar(&rev, "rev", "", "git branch, tag, or commit SHA")
+	f.BoolVar(&uncommitted, "uncommitted", false, "diff this checkout (tracked files in git, @ in jj) before you commit or push")
+	cmd.MarkFlagsMutuallyExclusive("rev", "uncommitted")
 	return cmd
 }
 

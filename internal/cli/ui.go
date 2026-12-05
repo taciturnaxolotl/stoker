@@ -1239,6 +1239,9 @@ func renderDiff(rawOut io.Writer, resp *protocol.DiffResponse) {
 		case n.Error != "":
 			statuses[i] = styleErr.Render("✗ error")
 			details[i] = styleErrDim.Render(cleanError(n.Error))
+		case n.New:
+			statuses[i] = styleWarn.Render("+ new")
+			details[i] = styleDim.Render(shortStoreName(n.TargetPath) + " (not in the fleet yet)")
 		case n.Changed:
 			statuses[i] = styleWarn.Render("● changed")
 			if n.Diff != nil && n.Diff.Summary != "" {

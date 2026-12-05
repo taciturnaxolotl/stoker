@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -85,5 +86,34 @@ func TestEmptyTokenFileRejected(t *testing.T) {
 	a := AuthConfig{Mode: "token", TokenFile: tmp}
 	if err := a.Normalize(); err == nil {
 		t.Fatalf("expected error for empty token file")
+	}
+}
+
+func TestUncommittedDiffNeedsRepoURL(t *testing.T) {
+	cfg := CoordinatorConfig{AllowUncommittedDiff: true, Auth: AuthConfig{Mode: "none"}}
+	if err := cfg.Normalize(); err == nil || !strings.Contains(err.Error(), "repo_url") {
+		t.Fatalf("Normalize = %v, want a repo_url error", err)
+	}
+}
+
+func TestParseNodeTargetsIgnoresHowToReachNodes(t *testing.T) {
+	secret := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(secret, []byte("s"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	data := `{"web": {"name": "other", "address": "evil:1", "system": "aarch64-darwin", "agent_token_file": "` + secret + `"}, "bare": {"system": "x86_64-linux"}}`
+	nodes, err := ParseNodeTargets([]byte(data), ".json", "nodes.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	web := nodes["web"]
+	if web.Name != "web" || web.Address != "" || web.AgentToken != "" || web.AgentTokenFile != "" {
+		t.Errorf("web = %+v, want only evaluation fields under its key", web)
+	}
+	if web.Platform != "darwin" || web.FlakeAttr != "darwinConfigurations.web" {
+		t.Errorf("web target = %s %s, want darwin defaults", web.Platform, web.FlakeAttr)
+	}
+	if nodes["bare"].FlakeAttr != "nixosConfigurations.bare" {
+		t.Errorf("a node without an address should still be a target: %+v", nodes["bare"])
 	}
 }

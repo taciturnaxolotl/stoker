@@ -81,7 +81,7 @@ func NewServer(cfg *config.AgentConfig, opts ServerOptions) (*Server, error) {
 		state:     state,
 		plat:      plat,
 		nixRunner: nixRunner,
-		repo:      gitrepo.New("", cfg.RepoDir, "", []string{"*"}),
+		repo:      gitrepo.New("", cfg.RepoDir, ""),
 		startedAt: time.Now(),
 		selfBin:   selfBin,
 	}, nil
@@ -168,12 +168,12 @@ func (s *Server) handleBuild(w http.ResponseWriter, r *http.Request) {
 	var flakeRef string
 	if req.DrvPath == "" {
 		emit(protocol.BuildEvent{Type: protocol.BuildEventLog, Line: fmt.Sprintf("fetching %s @ %.7s", strings.TrimSuffix(path.Base(req.RepoURL), ".git"), req.Rev)})
-		_, ref, err := s.repo.FetchURL(r.Context(), req.RepoURL, req.Rev)
+		rev, err := s.repo.FetchURL(r.Context(), req.RepoURL, req.Rev)
 		if err != nil {
 			emit(protocol.BuildEvent{Type: protocol.BuildEventError, Error: err.Error()})
 			return
 		}
-		flakeRef = ref
+		flakeRef = rev.FlakeRef
 	}
 
 	outPath, builtDrvs, err := s.nixRunner.Build(r.Context(), flakeRef, req.FlakeAttr, req.DrvPath, func(ev nix.BuildProgress) {
