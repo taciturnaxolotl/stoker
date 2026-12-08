@@ -23,7 +23,7 @@
             version = self.shortRev or "dev";
             src = self;
 
-            vendorHash = "sha256-mmCdJzqDhJLpvOmuscR8v+EDdLXUusIFil9hnslvWIE=";
+            vendorHash = "sha256-FxI8HN4zLdNwr4x1krGc2mqSLKbUtgZWe0BB8f5rRtI=";
             # Keep the go-modules FOD name independent of shortRev so commits that
             # do not touch go.mod/go.sum reuse the cached vendor store path.
             overrideModAttrs = _: { name = "stoker-go-modules"; };
