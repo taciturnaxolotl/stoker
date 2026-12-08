@@ -128,6 +128,7 @@ platform = "darwin"
 flake_attr = "darwinConfigurations.beef"
 role = "builder"
 extra_systems = ["aarch64-linux"] # via darwin.linux-builder VM
+build_timeout = "2h"              # builds this node runs (default 90m)
 
 [nodes.terebithia]
 address = "terebithia:7421"

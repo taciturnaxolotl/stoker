@@ -52,4 +52,5 @@ role = "light"
 builder_fallback = "mac-studio"
 light_drv_budget = 25 # set to 0 to always offload builds
 allow_local_fallback = true
+# build_timeout = "30m" # for builds run on this node; default 90m
 # health_check_url = "http://edge-vps:8080/healthz"

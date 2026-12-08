@@ -1,6 +1,7 @@
 package config
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -99,6 +100,7 @@ type NodeConfig struct {
 	AllowLocalFallback *bool    `toml:"allow_local_fallback" json:"allow_local_fallback,omitempty"`
 	LightDrvBudget     *int     `toml:"light_drv_budget" json:"light_drv_budget,omitempty"`
 	ConfirmTimeout     Duration `toml:"confirm_timeout" json:"confirm_timeout,omitzero"`
+	BuildTimeout       Duration `toml:"build_timeout" json:"build_timeout,omitzero"`
 	TwoStage           *bool    `toml:"two_stage" json:"two_stage,omitempty"`
 	HealthCheckURL     string   `toml:"health_check_url" json:"health_check_url,omitempty"`
 	AgentToken         string   `toml:"agent_token" json:"agent_token,omitempty"`
@@ -133,6 +135,9 @@ func (n *NodeConfig) Normalize(name string) error {
 	}
 	if n.LightDrvBudget != nil && *n.LightDrvBudget < 0 {
 		return fmt.Errorf("node %q: light_drv_budget must be >= 0", name)
+	}
+	if n.BuildTimeout.Duration < 0 {
+		return fmt.Errorf("node %q: build_timeout must be >= 0", name)
 	}
 	var err error
 	if n.AgentToken, err = ResolveToken("node "+name+" agent_token_file", n.AgentToken, n.AgentTokenFile); err != nil {
@@ -189,6 +194,11 @@ func (n *NodeConfig) Budget() int {
 		return 25
 	}
 	return *n.LightDrvBudget
+}
+
+// BuildLimit returns how long a build on this node may run (default 90m when unset).
+func (n *NodeConfig) BuildLimit() time.Duration {
+	return cmp.Or(n.BuildTimeout.Duration, 90*time.Minute)
 }
 
 // CoordinatorConfig is loaded from /etc/stoker/coordinator.toml (or --config).

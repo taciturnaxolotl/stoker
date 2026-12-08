@@ -12,8 +12,6 @@ import (
 	"tangled.org/dunkirk.sh/stoker/internal/protocol"
 )
 
-const defaultBuildTimeout = 30 * time.Minute
-
 // AgentClient talks to a stoker-agent HTTP server over Tailscale (or token-authed HTTP).
 type AgentClient struct {
 	http *http.Client
@@ -65,11 +63,8 @@ func (c *AgentClient) DiffPaths(ctx context.Context, node config.NodeConfig, fro
 }
 
 func (c *AgentClient) Build(ctx context.Context, node config.NodeConfig, req protocol.BuildRequest, onLog func(protocol.BuildEvent)) (outPath string, builtDrvs int, err error) {
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, defaultBuildTimeout)
-		defer cancel()
-	}
+	ctx, cancel := context.WithTimeout(ctx, node.BuildLimit())
+	defer cancel()
 
 	resp, err := protocol.DoHTTP(ctx, c.http, "agent "+node.Name, http.MethodPost, node.BaseURL()+"/build", node.AgentToken, req)
 	if err != nil {

@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseNodesBytesShapes(t *testing.T) {
@@ -115,5 +116,26 @@ func TestParseNodeTargetsIgnoresHowToReachNodes(t *testing.T) {
 	}
 	if nodes["bare"].FlakeAttr != "nixosConfigurations.bare" {
 		t.Errorf("a node without an address should still be a target: %+v", nodes["bare"])
+	}
+}
+
+func TestBuildLimit(t *testing.T) {
+	nodes, err := ParseNodesBytes([]byte(`{"vps": {"address": "vps:7421", "system": "aarch64-linux", "build_timeout": "45m"}}`), ".json", "nodes.json")
+	if err != nil {
+		t.Fatalf("ParseNodesBytes: %v", err)
+	}
+	vps := nodes["vps"]
+	if got := vps.BuildLimit(); got != 45*time.Minute {
+		t.Fatalf("BuildLimit() = %s, want 45m", got)
+	}
+	var unset NodeConfig
+	if got := unset.BuildLimit(); got != 90*time.Minute {
+		t.Fatalf("default BuildLimit() = %s, want 90m", got)
+	}
+
+	neg := NodeConfig{Address: "vps:7421", System: "aarch64-linux"}
+	neg.BuildTimeout.Duration = -1
+	if err := neg.Normalize("vps"); err == nil || !strings.Contains(err.Error(), "build_timeout") {
+		t.Fatalf("negative build_timeout: err = %v", err)
 	}
 }
