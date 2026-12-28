@@ -18,6 +18,11 @@ let
 
   startWrapper = pkgs.writeShellScript "stoker-agent-start" ''
     set -euo pipefail
+    # A secrets manager may still be decrypting it at boot.
+    for _ in $(seq 30); do
+      if [ -z "''${STOKER_ENV_FILE:-}" ] || [ -r "$STOKER_ENV_FILE" ]; then break; fi
+      sleep 1
+    done
     if [ -n "''${STOKER_ENV_FILE:-}" ] && [ -r "$STOKER_ENV_FILE" ]; then
       set -a
       # shellcheck disable=SC1090
@@ -75,18 +80,20 @@ in
     '';
 
     launchd.daemons.stoker-agent = {
+      # Through `command`, which waits for the Nix volume to mount. At boot launchd gets here first, and it never
+      # retries a program it couldn't find.
+      command =
+        if cfg.environmentFile != null then
+          toString startWrapper
+        else
+          lib.escapeShellArgs [
+            (lib.getExe cfg.package)
+            "agent"
+            "--config"
+            (toString configPath)
+          ];
       serviceConfig = {
         Label = "sh.dunkirk.stoker-agent";
-        ProgramArguments =
-          if cfg.environmentFile != null then
-            [ (toString startWrapper) ]
-          else
-            [
-              (lib.getExe cfg.package)
-              "agent"
-              "--config"
-              (toString configPath)
-            ];
         EnvironmentVariables =
           {
             PATH = servicePath;
