@@ -12,6 +12,8 @@ concurrency:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    permissions:
+      deployments: write # for --github-deployments
     steps:
       - name: Connect to Tailscale
         uses: tailscale/github-action@v3
@@ -31,4 +33,5 @@ jobs:
       - name: Deploy changed hosts
         env:
           STOKER_COORDINATOR: ${{ vars.STOKER_COORDINATOR }}
-        run: stoker deploy --rev "${{ github.sha }}"
+          GITHUB_TOKEN: ${{ github.token }}
+        run: stoker deploy --rev "${{ github.sha }}" --github-deployments

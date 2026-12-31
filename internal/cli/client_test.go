@@ -229,7 +229,7 @@ func TestPlainDeployUIForCI(t *testing.T) {
 		{Node: "beef", Phase: protocol.PhaseEval, Msg: "evaluating darwinConfigurations.beef"},
 		{Node: "prattle", Phase: protocol.PhaseEval, Msg: "evaluating nixosConfigurations.prattle"},
 		{Node: "beef", Phase: protocol.PhaseEval, Status: "skipped", Msg: "unchanged", DurationMS: 13100},
-		{Node: "prattle", Phase: protocol.PhaseEval, Msg: "drv changed: x"},
+		{Node: "prattle", Phase: protocol.PhaseEval, Status: protocol.StatusChanged, Msg: "drv changed: x"},
 		{Node: "prattle", Phase: protocol.PhaseRoute, Msg: "building on prattle (builder role)"},
 		{Node: "prattle", Phase: protocol.PhaseBuild, Msg: "building etc", Active: act(protocol.ActiveBuild{Kind: "build", Name: "etc"})},
 		{Node: "prattle", Phase: protocol.PhaseBuild, Msg: "building etc (buildPhase)", Active: act(protocol.ActiveBuild{Kind: "build", Name: "etc", Phase: "buildPhase"})},

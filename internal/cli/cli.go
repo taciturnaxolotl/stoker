@@ -113,6 +113,18 @@ Point the CLI at your coordinator with --coordinator, STOKER_COORDINATOR, or you
 	return root
 }
 
+// deployObserver follows a deploy; Close gets the error the deploy call returned, if any.
+type deployObserver interface {
+	HandleEvent(ev protocol.Event)
+	Close(err error)
+}
+
+// jsonEvents prints each event as a JSON line.
+type jsonEvents struct{ enc *json.Encoder }
+
+func (j jsonEvents) HandleEvent(ev protocol.Event) { _ = j.enc.Encode(ev) }
+func (jsonEvents) Close(error)                     {}
+
 func newDeployCmd() *cobra.Command {
 	cf := &clientFlags{}
 	df := &directFlags{}
@@ -124,6 +136,7 @@ func newDeployCmd() *cobra.Command {
 		replace  bool
 		direct   bool
 		fallback bool
+		ghDeploy bool
 	)
 	cmd := &cobra.Command{
 		Use:     "deploy [node...]",
@@ -141,19 +154,25 @@ func newDeployCmd() *cobra.Command {
 				}
 			}
 			out := cmd.OutOrStdout()
-			enc := json.NewEncoder(out)
-			var ui *deployUI
-			if !cf.asJSON {
-				ui = newDeployUI(out)
+			var observers []deployObserver
+			if cf.asJSON {
+				observers = append(observers, jsonEvents{json.NewEncoder(out)})
+			} else {
+				observers = append(observers, newDeployUI(out))
+			}
+			if ghDeploy {
+				if gh, err := newGHDeployments(cmd.Context(), cmd.ErrOrStderr(), rev); err != nil {
+					warnGHDeployments(cmd.ErrOrStderr(), err)
+				} else {
+					observers = append(observers, gh)
+				}
 			}
 			gotEvent := false
 			onEvent := func(ev protocol.Event) {
 				gotEvent = true
-				if cf.asJSON {
-					_ = enc.Encode(ev)
-					return
+				for _, o := range observers {
+					o.HandleEvent(ev)
 				}
-				ui.HandleEvent(ev)
 			}
 			req := protocol.DeployRequest{
 				Rev:              rev,
@@ -173,8 +192,8 @@ func newDeployCmd() *cobra.Command {
 				onEvent(protocol.Event{Phase: protocol.PhaseFetch, Status: "offline", Msg: "coordinator unreachable; deploying directly to agents", Error: err.Error()})
 				ok, err = df.deploy(cmd.Context(), req, onEvent)
 			}
-			if ui != nil {
-				ui.Close(err)
+			for _, o := range observers {
+				o.Close(err)
 			}
 			if err != nil {
 				return err
@@ -198,6 +217,7 @@ func newDeployCmd() *cobra.Command {
 	f.StringVar(&df.repoURL, "repo-url", "", "flake repository the agents fetch in direct deploys")
 	f.StringVar(&df.agentTok, "agent-token", "", "agent bearer token for direct deploys (or STOKER_AGENT_TOKEN)")
 	f.BoolVar(&df.pushCache, "push-cache", false, "have agents push what they build in direct deploys (like push_cache_on_local_build)")
+	f.BoolVar(&ghDeploy, "github-deployments", false, "record each changed host as a GitHub deployment (in Actions; needs --rev and GITHUB_TOKEN)")
 	cmd.MarkFlagsMutuallyExclusive("direct", "fallback-direct")
 	return cmd
 }

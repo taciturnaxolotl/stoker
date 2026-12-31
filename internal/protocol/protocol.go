@@ -70,6 +70,9 @@ const (
 	PhaseDone     EventPhase = "done"
 )
 
+// StatusChanged marks the eval event of a host that is about to be deployed.
+const StatusChanged = "changed"
+
 // BuildEventType identifies the kind of line streamed from POST /build.
 type BuildEventType string
 

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -221,6 +222,15 @@ func TestEndToEndDeploySkipAndOffload(t *testing.T) {
 		}
 	}
 
+	var changed []string
+	for _, ev := range events {
+		if ev.Status == protocol.StatusChanged {
+			changed = append(changed, ev.Node)
+		}
+	}
+	if !slices.Equal(changed, []string{"vps"}) {
+		t.Fatalf("only vps should be announced as changed, got %v", changed)
+	}
 	if !builderSkipped {
 		t.Fatalf("expected unchanged builder node to be skipped; events=%+v", events)
 	}

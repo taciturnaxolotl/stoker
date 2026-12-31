@@ -108,7 +108,6 @@ func (s *Server) deployNode(
 		if !req.Force && status.CurrentSystem == evalRes.OutPath {
 			return skip(protocol.PhaseEval)
 		}
-		emit(protocol.Event{Node: node.Name, Phase: protocol.PhaseEval, Msg: fmt.Sprintf("drv changed: %s", filepath.Base(evalRes.OutPath))})
 	}
 
 	if req.DryRun {
@@ -123,6 +122,10 @@ func (s *Server) deployNode(
 			DurationMS: time.Since(start).Milliseconds(),
 		})
 		return true
+	}
+
+	if targetKnown {
+		emit(protocol.Event{Node: node.Name, Phase: protocol.PhaseEval, Status: protocol.StatusChanged, Msg: fmt.Sprintf("drv changed: %s", filepath.Base(evalRes.OutPath))})
 	}
 
 	s.setNodePhase(node.Name, deployID, protocol.PhaseRoute)

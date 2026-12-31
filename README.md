@@ -84,6 +84,10 @@ stoker deploy --fallback-direct --rev "$SHA" \
 
 The agents must allow the caller to write (`auth.allowed_tags`, say `tag:deploy`). With no evaluator on the caller, a direct deploy decides "unchanged" after the agent builds, cannot `--dry-run`, always offloads `light` nodes to their `builder_fallback`, and is not recorded in `stoker history`.
 
+### In GitHub Actions
+
+`stoker deploy` writes a job summary with each host's package changes, slow builds, and errors. With `--github-deployments` it also records each changed host as a GitHub deployment, in an environment named after the host. The job needs `deployments: write` and `GITHUB_TOKEN` in the step's environment; if GitHub refuses, stoker warns and the deploy carries on.
+
 The canonical repo for this is hosted on tangled over at [`https://tangled.org/dunkirk.sh/stoker`](https://tangled.org/dunkirk.sh/stoker)
 
 <p align="center">
