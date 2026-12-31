@@ -6,19 +6,14 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/charmbracelet/x/ansi"
 
 	"tangled.org/dunkirk.sh/stoker/internal/protocol"
 )
 
-const (
-	// stepSummaryOpenRows is the most package changes a host may have before its diff starts folded.
-	stepSummaryOpenRows = 40
-	// stepSummaryMaxBuilds caps the builds listed per host, slowest first.
-	stepSummaryMaxBuilds = 10
-)
+// stepSummaryInline is the most package changes named in the table; more are counted there and listed in a fold.
+const stepSummaryInline = 3
 
 // writeStepSummary appends a Markdown deploy report to the GitHub job summary page.
 func (u *deployUI) writeStepSummary() {
@@ -36,16 +31,8 @@ func (u *deployUI) writeStepSummary() {
 
 func (u *deployUI) formatStepSummary() string {
 	var b strings.Builder
-	b.WriteString("### stoker deploy")
-	if u.rev != "" {
-		fmt.Fprintf(&b, " `%s`", u.rev)
-	}
-	b.WriteString("\n\n")
-	if summary := u.formatFinalSummaryLocked(); summary != "" {
-		b.WriteString(ansi.Strip(summary) + "\n\n")
-	}
 	if u.warning != "" {
-		fmt.Fprintf(&b, "> [!WARNING]\n> %s\n\n", u.warning)
+		b.WriteString(u.warning + "\n\n")
 	}
 	if u.deployErr != "" {
 		b.WriteString(mdFence(u.deployErr) + "\n")
@@ -53,94 +40,118 @@ func (u *deployUI) formatStepSummary() string {
 	if len(u.order) == 0 {
 		return b.String()
 	}
-
-	b.WriteString("| host | result | time | packages | paths | size |\n|---|---|---|---|---|---|\n")
+	b.WriteString("| status | host | commits | changes |\n|---|---|---|---|\n")
 	for _, name := range u.order {
 		np := u.nodes[name]
-		o := outcomeOf(np)
-		packages, paths, size := "", "", ""
-		if np.diff != nil {
-			packages = firstNonEmpty(ansi.Strip(formatDiffCounts(np.diff)), "config only")
-			paths, size = stepSummaryTotals(np.diff)
+		word := outcomeOf(np).word
+		status := mdCode(strings.ToUpper(word[:1]) + word[1:])
+		if d := nodeDuration(np); d != "" {
+			status += " in " + mdCode(d)
 		}
-		fmt.Fprintf(&b, "| %s | %s | %s | %s | %s | %s |\n",
-			name, strings.TrimSpace(o.icon+" "+o.word), nodeDuration(np), packages, paths, size)
+		commits, changes := "", ""
+		if np.status == "ok" {
+			commits, changes = nowrap(mdCommits(np.prevRev, u.rev)), mdChanges(np.diff)
+		}
+		fmt.Fprintf(&b, "| %s | %s | %s | %s |\n", nowrap(status), mdCode(name), commits, changes)
 	}
 	for _, name := range u.order {
-		b.WriteString(formatStepSummaryNode(u.nodes[name]))
+		np := u.nodes[name]
+		if np.err != "" {
+			fmt.Fprintf(&b, "\n%s\n\n%s", mdCode(name), mdFence(np.err))
+		}
+		if packageChanges(np.diff) > stepSummaryInline {
+			fmt.Fprintf(&b, "\n<details><summary>%s packages</summary>\n\n%s\n</details>\n",
+				name, mdPackageTable(np.diff))
+		}
 	}
 	return b.String()
 }
 
-// stepSummaryTotals condenses the closure's PATHS and SIZE lines into table cells.
-func stepSummaryTotals(d *protocol.ClosureDiff) (paths, size string) {
-	if d.FromPaths > 0 || d.ToPaths > 0 {
-		paths = fmt.Sprintf("%d (+%d, -%d)", d.ToPaths, d.AddedPaths, d.RemovedPaths)
+func packageChanges(d *protocol.ClosureDiff) int {
+	if d == nil {
+		return 0
 	}
-	if d.FromBytes > 0 || d.ToBytes > 0 {
-		size = fmt.Sprintf("%s (%s)", formatBytes(d.ToBytes), formatSignedBytes(d.ToBytes-d.FromBytes))
-	}
-	return paths, size
+	return len(d.Updated) + len(d.Added) + len(d.Removed)
 }
 
-// formatStepSummaryNode is one host's error, package changes and builds, or ""
-// when the table row already says everything.
-func formatStepSummaryNode(np *nodeProgress) string {
+// mdChanges names a few package changes, or counts them.
+func mdChanges(d *protocol.ClosureDiff) string {
+	switch n := packageChanges(d); {
+	case d == nil:
+		return ""
+	case n == 0:
+		return "config only"
+	case n > stepSummaryInline:
+		return fmt.Sprintf("%d packages", n)
+	}
+	var parts []string
+	for _, pc := range slices.Concat(d.Updated, d.Added, d.Removed) {
+		parts = append(parts, mdCode(pc.Name)+" "+mdChange(pc))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func mdPackageTable(d *protocol.ClosureDiff) string {
 	var b strings.Builder
-	if np.err != "" {
-		b.WriteString("\n" + mdFence(np.err))
-	}
-	if d := np.diff; d != nil {
-		if n := len(d.Updated) + len(d.Added) + len(d.Removed); n > 0 {
-			open := ""
-			if n <= stepSummaryOpenRows {
-				open = " open"
-			}
-			fmt.Fprintf(&b, "\n<details%s><summary>package changes (%s)</summary>\n\n%s\n</details>\n",
-				open, ansi.Strip(formatDiffCounts(d)), mdFence(strings.Join(formatDiffLines(d, 0, ""), "\n")))
+	b.WriteString("| package | change | size |\n|---|---|---|\n")
+	for _, pc := range slices.Concat(d.Updated, d.Added, d.Removed) {
+		size := ""
+		if pc.SizeDelta > dixSizeNoise || pc.SizeDelta < -dixSizeNoise {
+			size = nowrap(formatSignedBytes(pc.SizeDelta))
 		}
+		fmt.Fprintf(&b, "| %s | %s | %s |\n", mdCode(pc.Name), mdChange(pc), size)
 	}
-	b.WriteString(formatStepSummaryBuilds(np))
-	if b.Len() == 0 {
-		return ""
-	}
-	return "\n#### " + np.name + "\n" + b.String()
+	return b.String()
 }
 
-// formatStepSummaryBuilds lists failed builds and those that took a second or
-// more; the rest are mostly generated config files, so they are only counted.
-func formatStepSummaryBuilds(np *nodeProgress) string {
-	var shown []protocol.ActiveBuild
-	total := 0
-	for _, a := range np.drvs {
-		if a.Status == "" {
-			continue
-		}
-		total++
-		if a.Status == "failed" || a.ElapsedMS >= time.Second.Milliseconds() {
-			shown = append(shown, a)
-		}
+// mdChange is a package's old and new versions, or what else happened to it.
+func mdChange(pc protocol.PackageChange) string {
+	from, to := formatDixVersions(pc.Versions, false)
+	from, to = ansi.Strip(from), ansi.Strip(to)
+	switch {
+	case from == "" && to == "" && pc.Status != "added" && pc.Status != "removed":
+		return "rebuilt"
+	case from == "":
+		return strings.TrimSpace("added " + mdCode(to))
+	case to == "":
+		return strings.TrimSpace("removed " + mdCode(from))
 	}
-	if len(shown) == 0 {
+	return mdCode(from) + " → " + mdCode(to)
+}
+
+func mdCommits(from, to string) string {
+	if to == "" {
 		return ""
 	}
-	slices.SortFunc(shown, func(x, y protocol.ActiveBuild) int {
-		return cmp.Or(
-			cmp.Compare(boolCount(y.Status == "failed"), boolCount(x.Status == "failed")),
-			cmp.Compare(y.ElapsedMS, x.ElapsedMS),
-			cmp.Compare(x.Name, y.Name),
-		)
-	})
-	shown = shown[:min(len(shown), stepSummaryMaxBuilds)]
+	repo := os.Getenv("GITHUB_REPOSITORY")
+	base := cmp.Or(os.Getenv("GITHUB_SERVER_URL"), "https://github.com") + "/" + repo
+	commit := func(rev string) string {
+		if repo == "" {
+			return mdCode(rev7(rev))
+		}
+		return fmt.Sprintf("[%s](%s/commit/%s)", mdCode(rev7(rev)), base, rev)
+	}
+	if from == "" || rev7(from) == rev7(to) {
+		return commit(to)
+	}
+	out := commit(from) + " → " + commit(to)
+	if repo != "" {
+		out += fmt.Sprintf(" ([diff](%s/compare/%s...%s))", base, from, to)
+	}
+	return out
+}
 
-	lines := make([]string, 0, len(shown)+1)
-	for _, a := range shown {
-		lines = append(lines, formatActivity(a, time.Duration(a.ElapsedMS)*time.Millisecond))
+// rev7 is a commit as GitHub abbreviates it.
+func rev7(rev string) string { return rev[:min(len(rev), 7)] }
+
+// nowrap keeps a table cell on one line.
+func nowrap(s string) string { return strings.ReplaceAll(s, " ", "&nbsp;") }
+
+func mdCode(s string) string {
+	if s == "" {
+		return ""
 	}
-	if rest := total - len(shown); rest > 0 {
-		lines = append(lines, fmt.Sprintf("… and %d more", rest))
-	}
-	return fmt.Sprintf("\n<details><summary>builds (%d)</summary>\n\n%s\n</details>\n", total, mdFence(strings.Join(lines, "\n")))
+	return "`" + s + "`"
 }
 
 // mdFence wraps terminal output in a code block that backticks in it cannot close.

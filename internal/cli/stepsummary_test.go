@@ -16,6 +16,8 @@ func stepSummary(t *testing.T, deployErr error, events ...protocol.Event) string
 	path := filepath.Join(t.TempDir(), "summary.md")
 	t.Setenv("GITHUB_ACTIONS", "true")
 	t.Setenv("GITHUB_STEP_SUMMARY", path)
+	t.Setenv("GITHUB_SERVER_URL", "https://github.com")
+	t.Setenv("GITHUB_REPOSITORY", "me/dots")
 	ui := newDeployUI(&bytes.Buffer{})
 	for _, ev := range events {
 		ui.HandleEvent(ev)
@@ -29,36 +31,53 @@ func stepSummary(t *testing.T, deployErr error, events ...protocol.Event) string
 	return string(md)
 }
 
-func TestStepSummaryConfigOnlyAndFailure(t *testing.T) {
-	active := []protocol.ActiveBuild{
-		{Kind: "build", Name: "etc", Drv: "etc.drv", Status: "done", ElapsedMS: 100},
-		{Kind: "build", Name: "system-units", Drv: "units.drv", Status: "done", ElapsedMS: 2000},
-		{Kind: "build", Name: "pear-0.1.0", Drv: "pear.drv", Status: "done", ElapsedMS: 184000},
+func stokerBump() *protocol.ClosureDiff {
+	return &protocol.ClosureDiff{
+		Updated:   []protocol.PackageChange{{Name: "stoker", Versions: []protocol.VersionDiff{{Old: "34dcaa2", New: "2c70b0b", OldCount: 1, NewCount: 1}}}},
+		FromPaths: 10, ToPaths: 11, AddedPaths: 2, RemovedPaths: 1,
+	}
+}
+
+func TestStepSummary(t *testing.T) {
+	many := &protocol.ClosureDiff{
+		Updated: []protocol.PackageChange{
+			{Name: "ada", Status: "upgraded", SizeDelta: 207053, Versions: []protocol.VersionDiff{{Old: "4.0.0", New: "4.1.1", OldCount: 1, NewCount: 1}}},
+			{Name: "bash", Status: "changed", SizeDelta: 100},
+			{Name: "openssl", Status: "upgraded", Versions: []protocol.VersionDiff{{New: "3.5.10", NewCount: 1}}},
+		},
+		Removed: []protocol.PackageChange{{Name: "halloy", Status: "removed", SizeDelta: -2 << 20, Versions: []protocol.VersionDiff{{Old: "1.0", OldCount: 1}}}},
+	}
+	route := func(node, prev string) protocol.Event {
+		return protocol.Event{Node: node, Phase: protocol.PhaseRoute, Msg: "building on " + node + " (builder role)", PrevRev: prev}
+	}
+	ok := func(node string, ms int64, diff *protocol.ClosureDiff) protocol.Event {
+		return protocol.Event{Node: node, Phase: protocol.PhaseConfirm, Status: "ok", DurationMS: ms, Diff: diff}
 	}
 	md := stepSummary(t, nil,
-		protocol.Event{Phase: protocol.PhaseFetch, Status: "offline", Msg: "coordinator is offline"},
-		protocol.Event{Node: "terebithia", Phase: protocol.PhaseBuild, Active: &active},
-		protocol.Event{Node: "terebithia", Phase: protocol.PhaseConfirm, Status: "ok", DurationMS: 317000, Diff: &protocol.ClosureDiff{
-			FromPaths: 1884, ToPaths: 1884, AddedPaths: 8, RemovedPaths: 8, FromBytes: 1 << 30, ToBytes: 1<<30 + 166<<10,
-		}},
-		protocol.Event{Node: "prattle", Phase: protocol.PhaseBuild, Status: "failed", Error: "builder failed:\n```\nboom\n```"},
-		protocol.Event{Phase: protocol.PhaseDone, Status: "failed", Msg: "one or more nodes failed"},
+		protocol.Event{Phase: protocol.PhaseFetch, Status: "ok", Msg: "resolved commit 43a1c25b8779"},
+		route("prattle", "5650f7df14aa"), ok("prattle", 87000, stokerBump()),
+		route("terebithia", "43a1c25b8779"), ok("terebithia", 111000, &protocol.ClosureDiff{FromPaths: 8, ToPaths: 8}),
+		route("beef", ""), ok("beef", 83000, many),
+		protocol.Event{Node: "idle", Phase: protocol.PhaseEval, Status: "skipped", DurationMS: 9000},
+		protocol.Event{Node: "bad", Phase: protocol.PhaseBuild, Status: "failed", Error: "builder failed:\n```\nboom\n```"},
 	)
-	for _, want := range []string{
-		"1 deployed, 1 failed in",
-		"> coordinator is offline;",
-		"| terebithia | ✔ deployed | 5m17s | config only | 1884 (+8, -8) | 1.00 GiB (+166.0 KiB) |",
-		"builds (3)",
-		"✔ pear-0.1.0 ⏱ 3m04s\n✔ system-units ⏱ 2s\n… and 1 more",
-		"| prattle | ⚠ failed |",
-		"````\nbuilder failed:\n```\nboom\n```\n````",
-	} {
-		if !strings.Contains(md, want) {
-			t.Errorf("missing %q", want)
+	want := "| status | host | commits | changes |\n|---|---|---|---|\n" +
+		"| `Deployed`&nbsp;in&nbsp;`1m27s` | `prattle` | [`5650f7d`](https://github.com/me/dots/commit/5650f7df14aa)&nbsp;→&nbsp;[`43a1c25`](https://github.com/me/dots/commit/43a1c25b8779)&nbsp;([diff](https://github.com/me/dots/compare/5650f7df14aa...43a1c25b8779)) | `stoker` `34dcaa2` → `2c70b0b` |\n" +
+		"| `Deployed`&nbsp;in&nbsp;`1m51s` | `terebithia` | [`43a1c25`](https://github.com/me/dots/commit/43a1c25b8779) | config only |\n" +
+		"| `Deployed`&nbsp;in&nbsp;`1m23s` | `beef` | [`43a1c25`](https://github.com/me/dots/commit/43a1c25b8779) | 4 packages |\n" +
+		"| `Unchanged`&nbsp;in&nbsp;`9s` | `idle` |  |  |\n" +
+		"| `Failed` | `bad` |  |  |\n"
+	if !strings.HasPrefix(md, want) {
+		t.Errorf("got:\n%s\nwant prefix:\n%s", md, want)
+	}
+	for _, w := range []string{"<details><summary>beef packages</summary>\n\n| package | change | size |\n|---|---|---|\n" +
+		"| `ada` | `4.0.0` → `4.1.1` | +202.2&nbsp;KiB |\n| `bash` | rebuilt |  |\n| `openssl` | added `3.5.10` |  |\n| `halloy` | removed `1.0` | -2.00&nbsp;MiB |\n\n</details>", "````\nbuilder failed:\n```\nboom\n```\n````"} {
+		if !strings.Contains(md, w) {
+			t.Errorf("missing %q", w)
 		}
 	}
-	if strings.Contains(md, "package changes") {
-		t.Error("a config-only deploy has no package changes to list")
+	if strings.Count(md, "<details>") != 1 {
+		t.Error("only a long package list needs a fold")
 	}
 }
 
@@ -72,7 +91,7 @@ func TestStepSummaryDeployError(t *testing.T) {
 func TestStepSummaryDroppedStream(t *testing.T) {
 	md := stepSummary(t, errors.New("deploy stream ended without completion event"),
 		protocol.Event{Node: "prattle", Phase: protocol.PhaseBuild, Msg: "building etc"})
-	for _, want := range []string{"deploy stream ended without completion event", "| prattle | canceled |"} {
+	for _, want := range []string{"deploy stream ended without completion event", "| `Canceled` | `prattle` |"} {
 		if !strings.Contains(md, want) {
 			t.Errorf("missing %q", want)
 		}

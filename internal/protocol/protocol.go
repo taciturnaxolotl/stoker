@@ -253,6 +253,7 @@ type Event struct {
 	Graph      *BuildGraph    `json:"graph,omitempty"`
 	Log        *BuildLog      `json:"log,omitempty"`
 	Error      string         `json:"error,omitempty"`
+	PrevRev    string         `json:"prev_rev,omitempty"` // on the route event: what the node ran before
 }
 
 // HistoryEntry is persisted in coordinator's history.jsonl ring buffer.

@@ -133,7 +133,7 @@ func (s *Server) deployNode(
 	if err != nil {
 		return fail(protocol.PhaseRoute, "failed", evalRes.OutPath, evalRes.DrvPath, nil, err.Error())
 	}
-	emit(protocol.Event{Node: node.Name, Phase: protocol.PhaseRoute, Msg: fmt.Sprintf("building on %s (%s)", builder.Name, routeReason)})
+	emit(protocol.Event{Node: node.Name, Phase: protocol.PhaseRoute, Msg: fmt.Sprintf("building on %s (%s)", builder.Name, routeReason), PrevRev: status.LastRev})
 
 	s.setNodePhase(node.Name, deployID, protocol.PhaseBuild)
 	offloaded := builder.Name != node.Name

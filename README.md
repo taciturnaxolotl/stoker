@@ -86,7 +86,7 @@ The agents must allow the caller to write (`auth.allowed_tags`, say `tag:deploy`
 
 ### In GitHub Actions
 
-`stoker deploy` writes a job summary with each host's package changes, slow builds, and errors. With `--github-deployments` it also records each changed host as a GitHub deployment, in an environment named after the host. The job needs `deployments: write` and `GITHUB_TOKEN` in the step's environment; if GitHub refuses, stoker warns and the deploy carries on.
+`stoker deploy` writes a job summary with each host's result, commits, and package changes. With `--github-deployments` it also records each changed host as a GitHub deployment, in an environment named after the host. The job needs `deployments: write` and `GITHUB_TOKEN` in the step's environment; if GitHub refuses, stoker warns and the deploy carries on.
 
 The canonical repo for this is hosted on tangled over at [`https://tangled.org/dunkirk.sh/stoker`](https://tangled.org/dunkirk.sh/stoker)
 

@@ -164,6 +164,7 @@ type nodeProgress struct {
 	finished   bool
 	lastLog    string
 	err        string // why the node failed or was offline, unstyled
+	prevRev    string // the commit it ran before this deploy
 
 	// Plain (non-TTY) mode bookkeeping.
 	printedPhase protocol.EventPhase
@@ -346,6 +347,9 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 	}
 
 	np.phase = ev.Phase
+	if ev.PrevRev != "" {
+		np.prevRev = ev.PrevRev
+	}
 	if ev.DurationMS > 0 {
 		np.durationMS = ev.DurationMS
 	}

@@ -219,6 +219,7 @@ func TestPlainDeployUIForCI(t *testing.T) {
 	t.Setenv("NO_COLOR", "1")
 	summary := filepath.Join(t.TempDir(), "summary.md")
 	t.Setenv("GITHUB_STEP_SUMMARY", summary)
+	t.Setenv("GITHUB_REPOSITORY", "")
 
 	var buf bytes.Buffer
 	ui := newDeployUI(&buf)
@@ -274,15 +275,8 @@ func TestPlainDeployUIForCI(t *testing.T) {
 		t.Errorf("individual downloads should not be listed in CI output")
 	}
 	md, _ := os.ReadFile(summary)
-	for _, want := range []string{
-		"| beef | · unchanged | 13s |  |  |  |",
-		"| prattle | ✔ deployed | 50s | ~1 | 11 (+2, -1) |  |",
-		"<details open><summary>package changes (~1)</summary>",
-		"[C*] stoker 5b3262a -> 9f65a6d",
-	} {
-		if !strings.Contains(string(md), want) {
-			t.Errorf("step summary is missing %q", want)
-		}
+	if want := "| `Deployed`&nbsp;in&nbsp;`50s` | `prattle` | `43a1c25` | `stoker` `5b3262a` → `9f65a6d` |"; !strings.Contains(string(md), want) {
+		t.Errorf("step summary is missing %q", want)
 	}
 	t.Log("\n" + string(md))
 }

@@ -188,8 +188,6 @@ func TestEndToEndDeploySkipAndOffload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("coordinator.NewServer: %v", err)
 	}
-	_ = sha
-
 	// Empty-body POST /deploy should be accepted and deploy all nodes.
 	rec := httptest.NewRecorder()
 	coordSrv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/deploy", nil))
@@ -256,6 +254,17 @@ func TestEndToEndDeploySkipAndOffload(t *testing.T) {
 	}
 	if len(hist) != 1 || hist[0].Node != "vps" || hist[0].Status != "ok" {
 		t.Fatalf("unexpected history: %+v", hist)
+	}
+
+	// The next deploy says which commit it replaces.
+	var prev []string
+	coordSrv.Deploy(t.Context(), protocol.DeployRequest{Nodes: []string{"vps"}, Force: true}, "test", func(ev protocol.Event) {
+		if ev.Phase == protocol.PhaseRoute {
+			prev = append(prev, ev.PrevRev)
+		}
+	})
+	if !slices.Equal(prev, []string{sha}) {
+		t.Fatalf("previous commit = %v, want %s", prev, sha)
 	}
 }
 
