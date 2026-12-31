@@ -180,7 +180,7 @@ Once the coordinator knows which nodes actually changed, it decides *where* each
 The target host itself has CPU, RAM, and a warm `/nix/store`.
 1. Coordinator sends `POST /build` to the host's agent with `{repo_url, rev, flake_attr}` (or copies the `.drv` closure via `nix copy --derivation` if the agent doesn't keep a git mirror; keeping a tiny shallow git checkout on builders avoids even copying `.drv` closures).
 2. The builder runs `nix build --no-link --print-out-paths` against its warm store.
-3. If `cache_push_cmd` is configured, the builder pushes newly created outputs to `attic` in the background (non-blocking or best-effort, never fails a deploy).
+3. If `cache_push_cmd` is configured, the builder pushes newly created outputs to `attic` in the background, which never fails a deploy. The newest build waits on disk until its upload succeeds, so it survives an agent restart, and failures are logged and retried.
 
 ### Case B: `role = "light"` (e.g., `terebithia`)
 Small VPSes have warm stores for runtime closures, so building 8 tiny config derivations (`etc.drv`, `system-units.drv`, `activate.drv`) locally takes ~3 seconds and requires zero network transfer. Compiling a Rust or Go package locally would thrash the VPS.

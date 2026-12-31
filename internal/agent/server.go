@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path"
@@ -26,6 +27,7 @@ type Server struct {
 	plat      Platform
 	nixRunner nix.Runner
 	repo      *gitrepo.Repo
+	pusher    *cachePusher
 	startedAt time.Time
 	selfBin   string
 }
@@ -82,9 +84,19 @@ func NewServer(cfg *config.AgentConfig, opts ServerOptions) (*Server, error) {
 		plat:      plat,
 		nixRunner: nixRunner,
 		repo:      gitrepo.New("", cfg.RepoDir, ""),
+		pusher: newCachePusher(state.QueuedPushPath(), func(ctx context.Context, storePath string) error {
+			return nixRunner.PushCache(ctx, cfg.CachePushCmd, storePath)
+		}),
 		startedAt: time.Now(),
 		selfBin:   selfBin,
 	}, nil
+}
+
+// PushQueued uploads builds to the cache in the background until ctx ends.
+func (s *Server) PushQueued(ctx context.Context, logger *log.Logger) {
+	if len(s.cfg.CachePushCmd) > 0 {
+		s.pusher.Run(ctx, logger)
+	}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -192,11 +204,9 @@ func (s *Server) handleBuild(w http.ResponseWriter, r *http.Request) {
 		}
 		emit(protocol.BuildEvent{Type: protocol.BuildEventLog, Line: "cache push complete"})
 	} else if req.PushCache && len(s.cfg.CachePushCmd) > 0 {
-		go func(p string) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-			defer cancel()
-			_ = s.nixRunner.PushCache(ctx, s.cfg.CachePushCmd, p)
-		}(outPath)
+		if err := s.pusher.Queue(outPath); err != nil {
+			emit(protocol.BuildEvent{Type: protocol.BuildEventLog, Line: fmt.Sprintf("warning: cache push not queued: %v", err)})
+		}
 	}
 
 	emit(protocol.BuildEvent{

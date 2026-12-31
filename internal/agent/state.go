@@ -76,6 +76,10 @@ func (s *StateStore) PendingPath() string { return filepath.Join(s.stateDir, "pe
 func (s *StateStore) LockPath() string    { return filepath.Join(s.stateDir, "deploy.lock") }
 func (s *StateStore) LastPath() string    { return filepath.Join(s.persistDir, "last-result.json") }
 
+func (s *StateStore) QueuedPushPath() string {
+	return filepath.Join(s.persistDir, "queued-push.json")
+}
+
 func (s *StateStore) LogPath(deployID string) string {
 	return filepath.Join(s.stateDir, fmt.Sprintf("activate-%s.log", deployID))
 }

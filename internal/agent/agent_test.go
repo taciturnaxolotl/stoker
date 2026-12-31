@@ -77,6 +77,7 @@ func (f *fakePlatform) StopDetached(unitName string, _ int) {
 
 type fakeNixRunner struct {
 	realizeErr error
+	push       func(context.Context, string) error
 	diff       *protocol.ClosureDiff
 }
 
@@ -95,7 +96,9 @@ func (f *fakeNixRunner) Realize(context.Context, string, func(string)) error {
 func (f *fakeNixRunner) ClosureDiff(context.Context, string, string) (*protocol.ClosureDiff, error) {
 	return f.diff, nil
 }
-func (f *fakeNixRunner) PushCache(context.Context, []string, string) error { return nil }
+func (f *fakeNixRunner) PushCache(ctx context.Context, _ []string, storePath string) error {
+	return f.push(ctx, storePath)
+}
 
 func TestActivateAndConfirmFlow(t *testing.T) {
 	stateDir := t.TempDir()

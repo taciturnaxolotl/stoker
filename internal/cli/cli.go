@@ -464,6 +464,7 @@ func newAgentCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			go srv.PushQueued(cmd.Context(), daemonLogger("agent", cmd.ErrOrStderr()))
 			return serveHTTP(cmd.Context(), "agent", cfg.ListenAddr, cfg.ListenPort, srv.Handler(), cmd.ErrOrStderr())
 		},
 	}
@@ -542,8 +543,12 @@ func newWatchdogCmd() *cobra.Command {
 	return cmd
 }
 
+func daemonLogger(role string, out io.Writer) *log.Logger {
+	return log.New(out, fmt.Sprintf("[stoker-%s] ", role), log.LstdFlags)
+}
+
 func serveHTTP(ctx context.Context, role, listenAddr string, port int, handler http.Handler, logOut io.Writer) error {
-	logger := log.New(logOut, fmt.Sprintf("[stoker-%s] ", role), log.LstdFlags)
+	logger := daemonLogger(role, logOut)
 	listeners, err := auth.ListenTailscale(ctx, listenAddr, port)
 	if err != nil {
 		return err
