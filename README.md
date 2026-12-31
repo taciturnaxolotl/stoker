@@ -75,18 +75,12 @@ stoker history --limit 10
 
 ### Without the coordinator
 
-Agents fetch, evaluate, and build on their own, so a deploy does not need the coordinator to be up. `--direct` drives the agents straight from the CLI, and `--fallback-direct` does that only when the coordinator cannot be reached:
+Agents fetch, evaluate, and build the closure on their own, so a deploy doesn't strickly need the coordinator. `--direct` allows you to deploy directly talking to the agents and `--fallback-direct` will try to use the coordinator first and then use direct:
 
 ```bash
 stoker deploy --fallback-direct --rev "$SHA" \
   --nodes-file nodes.json --repo-url https://example.com/fleet.git --push-cache
 ```
-
-The agents must allow the caller to write (`auth.allowed_tags`, say `tag:deploy`). With no evaluator on the caller, a direct deploy decides "unchanged" after the agent builds, cannot `--dry-run`, always offloads `light` nodes to their `builder_fallback`, and is not recorded in `stoker history`.
-
-### In GitHub Actions
-
-`stoker deploy` writes a job summary with each host's result, commits, and package changes. With `--github-deployments` it also records each changed host as a GitHub deployment, in an environment named after the host. The job needs `deployments: write` and `GITHUB_TOKEN` in the step's environment; if GitHub refuses, stoker warns and the deploy carries on.
 
 The canonical repo for this is hosted on tangled over at [`https://tangled.org/dunkirk.sh/stoker`](https://tangled.org/dunkirk.sh/stoker)
 
