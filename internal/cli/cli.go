@@ -145,7 +145,6 @@ func newDeployCmd() *cobra.Command {
 			var ui *deployUI
 			if !cf.asJSON {
 				ui = newDeployUI(out)
-				defer ui.Close()
 			}
 			gotEvent := false
 			onEvent := func(ev protocol.Event) {
@@ -173,6 +172,9 @@ func newDeployCmd() *cobra.Command {
 			if fallback && !gotEvent && protocol.IsUnreachable(err) {
 				onEvent(protocol.Event{Phase: protocol.PhaseFetch, Status: "offline", Msg: "coordinator unreachable; deploying directly to agents", Error: err.Error()})
 				ok, err = df.deploy(cmd.Context(), req, onEvent)
+			}
+			if ui != nil {
+				ui.Close(err)
 			}
 			if err != nil {
 				return err

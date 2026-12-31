@@ -144,6 +144,8 @@ type deployUI struct {
 	footerLines int
 	frame       int
 	rev         string
+	warning     string // set when the coordinator was down and the CLI drove the agents
+	deployErr   string // a failure of the deploy as a whole, not of one node
 	stopCh      chan struct{}
 	stoppedCh   chan struct{}
 }
@@ -162,6 +164,7 @@ type nodeProgress struct {
 	startedAt  time.Time
 	finished   bool
 	lastLog    string
+	err        string // why the node failed or was offline, unstyled
 
 	// Plain (non-TTY) mode bookkeeping.
 	printedPhase protocol.EventPhase
@@ -218,12 +221,15 @@ func (u *deployUI) tickLoop() {
 	}
 }
 
-func (u *deployUI) Close() {
-	if u.stopCh == nil {
-		return
-	}
+// Close renders the final result and writes the job summary. err is what the
+// deploy call returned, which no event reports.
+func (u *deployUI) Close(err error) {
 	close(u.stopCh)
 	<-u.stoppedCh
+	if err != nil {
+		u.deployErr = cleanError(err.Error())
+	}
+	u.writeStepSummary()
 }
 
 // heartbeatLinesLocked lists still-running builds for nodes that have been
@@ -283,9 +289,10 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 		case protocol.PhaseFetch:
 			switch ev.Status {
 			case "offline":
+				u.warning = ev.Msg + "; this deploy is not recorded in stoker history"
 				scrollLines = append(scrollLines, wrapLines(styleWarn.Render(glyphWarn+" "+ev.Msg), width, "  ")...)
 				if isGitHubActions() {
-					scrollLines = append(scrollLines, "::warning title=stoker: coordinator offline::"+ghaEscape(ev.Msg+"; this deploy is not recorded in stoker history"))
+					scrollLines = append(scrollLines, "::warning title=stoker: coordinator offline::"+ghaEscape(u.warning))
 				}
 			case "ok":
 				u.fetchMsg = ""
@@ -302,7 +309,8 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 		case protocol.PhaseDone:
 			u.fetchMsg = ""
 			if ev.Error != "" {
-				scrollLines = append(scrollLines, wrapLines(styleErr.Render("ERROR ")+cleanError(ev.Error), width, "  ")...)
+				u.deployErr = cleanError(ev.Error)
+				scrollLines = append(scrollLines, wrapLines(styleErr.Render("ERROR ")+u.deployErr, width, "  ")...)
 			} else if len(u.order) == 0 {
 				if ev.Status == "ok" {
 					scrollLines = append(scrollLines, styleOK.Render("> ")+firstNonEmpty(ev.Msg, "deploy complete"))
@@ -382,7 +390,8 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 		if !outcomeOf(np).failed() {
 			st = styleWarn
 		}
-		emitScroll(st.Render(cleanError(ev.Error)))
+		np.err = cleanError(ev.Error)
+		emitScroll(st.Render(np.err))
 	} else {
 		switch ev.Status {
 		case "skipped":
@@ -395,7 +404,8 @@ func (u *deployUI) HandleEvent(ev protocol.Event) {
 		case "failed", "rolled_back":
 			np.status = ev.Status
 			np.finished = true
-			emitScroll(styleErrDim.Render(firstNonEmpty(ev.Msg, ev.Status)))
+			np.err = firstNonEmpty(ev.Msg, ev.Status)
+			emitScroll(styleErrDim.Render(np.err))
 		case "ok":
 			if ev.Phase == protocol.PhaseConfirm {
 				np.status = "ok"
@@ -523,8 +533,7 @@ func (u *deployUI) renderFrameLocked(scrollLines []string, final bool) {
 }
 
 // renderPlainLocked appends lines for non-TTY output; the final call prints
-// the per-host results, folded into ::group:: sections on GitHub Actions, and
-// writes a Markdown job summary when $GITHUB_STEP_SUMMARY is set.
+// the per-host results, folded into ::group:: sections on GitHub Actions.
 func (u *deployUI) renderPlainLocked(lines []string, final bool) {
 	var buf strings.Builder
 	for _, l := range lines {
@@ -561,7 +570,7 @@ func (u *deployUI) renderPlainLocked(lines []string, final bool) {
 		for _, name := range u.order {
 			np := u.nodes[name]
 			if o := outcomeOf(np); gha && np.finished && o.annotation != "" {
-				fmt.Fprintf(&buf, "::%s title=stoker: %s %s::%s\n", o.annotation, name, o.state, ghaEscape(ansi.Strip(np.lastLog)))
+				fmt.Fprintf(&buf, "::%s title=stoker: %s %s::%s\n", o.annotation, name, o.state, ghaEscape(ansi.Strip(np.err)))
 			}
 		}
 		if summary := u.formatFinalSummaryLocked(); summary != "" {
@@ -570,57 +579,12 @@ func (u *deployUI) renderPlainLocked(lines []string, final bool) {
 			}
 			buf.WriteString(summary + "\n")
 		}
-		u.writeStepSummaryLocked()
 	}
 	_, _ = io.WriteString(u.out, buf.String())
 }
 
 func ghaEscape(s string) string {
 	return strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A").Replace(s)
-}
-
-// writeStepSummaryLocked appends a Markdown deploy report to the GitHub job summary page.
-func (u *deployUI) writeStepSummaryLocked() {
-	path := os.Getenv("GITHUB_STEP_SUMMARY")
-	if path == "" {
-		return
-	}
-	var b strings.Builder
-	b.WriteString("### stoker deploy")
-	if u.rev != "" {
-		fmt.Fprintf(&b, " `%s`", u.rev)
-	}
-	b.WriteString("\n\n| host | result | time | changes |\n|---|---|---|---|\n")
-	for _, name := range u.order {
-		np := u.nodes[name]
-		result, dur := ansi.Strip(nodeState(np)), nodeDuration(np)
-		changes := ansi.Strip(formatDiffCounts(np.diff))
-		fmt.Fprintf(&b, "| %s | %s | %s | %s |\n", name, result, dur, changes)
-	}
-	for _, name := range u.order {
-		np := u.nodes[name]
-		if np.status != "ok" || np.diff == nil {
-			continue
-		}
-		lines := formatDiffLines(np.diff, 0, "")
-		if len(lines) == 0 {
-			continue
-		}
-		fmt.Fprintf(&b, "\n<details><summary><b>%s</b> %s</summary>\n\n```\n", name, ansi.Strip(formatDiffCounts(np.diff)))
-		for _, l := range lines {
-			b.WriteString(ansi.Strip(l) + "\n")
-		}
-		b.WriteString("```\n\n</details>\n")
-	}
-	if summary := u.formatFinalSummaryLocked(); summary != "" {
-		b.WriteString("\n" + ansi.Strip(summary) + "\n")
-	}
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	_, _ = f.WriteString(b.String())
 }
 
 // nom frame glyphs and colors (nix-output-monitor lib/NOM/Print.hs).

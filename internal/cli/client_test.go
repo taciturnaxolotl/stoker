@@ -249,7 +249,7 @@ func TestPlainDeployUIForCI(t *testing.T) {
 	for _, ev := range events {
 		ui.HandleEvent(ev)
 	}
-	ui.Close()
+	ui.Close(nil)
 	out := buf.String()
 	t.Log("\n" + out)
 
@@ -274,8 +274,15 @@ func TestPlainDeployUIForCI(t *testing.T) {
 		t.Errorf("individual downloads should not be listed in CI output")
 	}
 	md, _ := os.ReadFile(summary)
-	if !strings.Contains(string(md), "| prattle | deployed | 50s | ~1 |") || !strings.Contains(string(md), "<details>") {
-		t.Errorf("unexpected step summary:\n%s", md)
+	for _, want := range []string{
+		"| beef | · unchanged | 13s |  |  |  |",
+		"| prattle | ✔ deployed | 50s | ~1 | 11 (+2, -1) |  |",
+		"<details open><summary>package changes (~1)</summary>",
+		"[C*] stoker 5b3262a -> 9f65a6d",
+	} {
+		if !strings.Contains(string(md), want) {
+			t.Errorf("step summary is missing %q", want)
+		}
 	}
 	t.Log("\n" + string(md))
 }
