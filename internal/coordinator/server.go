@@ -470,9 +470,15 @@ func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// Deploy runs a fleet deploy, streaming progress to emit. It always ends with
-// a PhaseDone event whose status is "ok" or "failed".
-func (s *Server) Deploy(ctx context.Context, req protocol.DeployRequest, caller string, emit func(protocol.Event)) {
+// Deploy runs a fleet deploy, streaming progress to send. It always ends with
+// a PhaseDone event whose status is "ok" or "failed". Calls to send never overlap.
+func (s *Server) Deploy(ctx context.Context, req protocol.DeployRequest, caller string, send func(protocol.Event)) {
+	var mu sync.Mutex
+	emit := func(ev protocol.Event) {
+		mu.Lock()
+		defer mu.Unlock()
+		send(ev)
+	}
 	emit(protocol.Event{Phase: protocol.PhaseFetch, Msg: "fetching repository"})
 	rev, err := s.repo.Resolve(ctx, req.Rev, s.deployBranches)
 	if err != nil {

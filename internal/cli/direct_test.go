@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -72,5 +73,36 @@ func TestDeployFallsBackToDirectWhenCoordinatorIsDown(t *testing.T) {
 	}
 	if !strings.Contains(out, "deploying directly to agents") || !strings.Contains(out, `"status":"skipped"`) {
 		t.Fatalf("expected fallback notice and an unchanged node; got:\n%s", out)
+	}
+}
+
+// Hosts deploy in parallel, but whatever follows the deploy sees one event at a time.
+func TestDirectDeployEventsDoNotOverlap(t *testing.T) {
+	var nodes []string
+	for i := range 4 {
+		nodes = append(nodes, fmt.Sprintf(`"n%d":{"address":"127.0.0.1:1","system":"x86_64-linux"}`, i))
+	}
+	nodesFile := filepath.Join(t.TempDir(), "nodes.json")
+	if err := os.WriteFile(nodesFile, []byte("{"+strings.Join(nodes, ",")+"}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	cmd := newDeployCmd()
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"--direct", "--json", "--rev", "abc123", "--nodes-file", nodesFile, "--repo-url", "https://example.com/fleet.git"})
+	if err := cmd.ExecuteContext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	offline := 0
+	if err := protocol.ReadNDJSON(&out, func(ev protocol.Event) error {
+		if ev.Status == "offline" {
+			offline++
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if offline != 4 {
+		t.Fatalf("got %d offline events, want 4", offline)
 	}
 }
